@@ -12,6 +12,13 @@ const VISIONOS_UA = "com.google.ios.youtube/1.0 (Apple Vision; U; CPU visionOS 1
 interface AndroidBridge {
   isEvaNative?: () => boolean;
   hasNativeMuxer?: () => boolean;
+  getAndroidSdkInt?: () => number;
+  canDrawOverlays?: () => boolean;
+  requestOverlayPermission?: () => void;
+  isFloatingBubbleActive?: () => boolean;
+  startFloatingBubble?: () => string;
+  stopFloatingBubble?: () => void;
+  readNativeClipboard?: () => string;
   httpRequestAsync?: (
     reqId: string,
     url: string,
@@ -42,7 +49,10 @@ type NativeEvent =
   | { type: "http"; reqId: string; ok: boolean; status: number; body?: string; error?: string }
   | { type: "dl_progress"; jobId: string; received: number; total: number; speedBps: number }
   | { type: "dl_done"; jobId: string; fileName: string; sizeBytes: number }
-  | { type: "dl_error"; jobId: string; aborted?: boolean; error: string };
+  | { type: "dl_error"; jobId: string; aborted?: boolean; error: string }
+  | { type: "clipboard_url"; url: string; fromBubble?: boolean };
+
+const clipListeners = new Set<(url: string, fromBubble: boolean) => void>();
 
 const httpWaiters = new Map<
   string,
@@ -89,6 +99,10 @@ function ensureDispatcher() {
             if (ev.aborted) err.name = "AbortError";
             d.reject(err);
           }
+        } else if (ev.type === "clipboard_url" && ev.url) {
+          for (const listener of clipListeners) {
+            listener(ev.url, Boolean(ev.fromBubble));
+          }
         }
       } catch {
         // ignore malformed bridge event
@@ -112,6 +126,51 @@ export function hasNativeDirectDownloader(): boolean {
 
 export function hasNativeMuxer(): boolean {
   return Boolean(getBridge()?.hasNativeMuxer?.() && getBridge()?.downloadMuxedDirect);
+}
+
+export function hasFloatingBubbleSupport(): boolean {
+  return Boolean(getBridge()?.startFloatingBubble && getBridge()?.stopFloatingBubble);
+}
+
+export function canDrawOverlays(): boolean {
+  return Boolean(getBridge()?.canDrawOverlays?.());
+}
+
+export function isFloatingBubbleActive(): boolean {
+  return Boolean(getBridge()?.isFloatingBubbleActive?.());
+}
+
+export function getAndroidSdkInt(): number {
+  return Number(getBridge()?.getAndroidSdkInt?.() ?? 0);
+}
+
+export function startFloatingBubble(): "started" | "needs_overlay_permission" | "unavailable" {
+  const b = getBridge();
+  if (!b?.startFloatingBubble) return "unavailable";
+  const res = b.startFloatingBubble();
+  if (res === "needs_overlay_permission") return "needs_overlay_permission";
+  if (res === "started") return "started";
+  return "unavailable";
+}
+
+export function stopFloatingBubble(): void {
+  getBridge()?.stopFloatingBubble?.();
+}
+
+export function readNativeClipboard(): string {
+  try {
+    return getBridge()?.readNativeClipboard?.() ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function onNativeClipboardUrl(cb: (url: string, fromBubble: boolean) => void): () => void {
+  ensureDispatcher();
+  clipListeners.add(cb);
+  return () => {
+    clipListeners.delete(cb);
+  };
 }
 
 export function nativeHttpRequest(

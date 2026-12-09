@@ -2,6 +2,8 @@ package com.eva.download;
 
 import android.Manifest;
 import android.app.DownloadManager;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
@@ -17,6 +19,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.util.Base64;
 import android.webkit.JavascriptInterface;
 import android.webkit.URLUtil;
@@ -72,11 +75,16 @@ public class MainActivity extends BridgeActivity {
     private final Map<String, AtomicBoolean> activeDownloadCancels = new ConcurrentHashMap<>();
     private final ExecutorService bgExecutor = Executors.newFixedThreadPool(4);
     private boolean bridgeReady = false;
+    private boolean pendingBubbleCheck = false;
+    private String lastEmittedClipUrl = null;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         ensureLegacyStoragePermission();
+        if (getIntent() != null && getIntent().getBooleanExtra(FloatingBubbleService.EXTRA_FROM_BUBBLE, false)) {
+            pendingBubbleCheck = true;
+        }
     }
 
     /**
@@ -103,11 +111,34 @@ public class MainActivity extends BridgeActivity {
         super.onNewIntent(intent);
         setIntent(intent);
         if (!bridgeReady) return;
+        if (intent != null && intent.getBooleanExtra(FloatingBubbleService.EXTRA_FROM_BUBBLE, false)) {
+            pendingBubbleCheck = true;
+        }
         String target = resolveShareTargetUrl(intent);
-        if (target == null || getBridge() == null) return;
-        WebView webView = getBridge().getWebView();
+        if (target != null && getBridge() != null) {
+            WebView webView = getBridge().getWebView();
+            if (webView != null) {
+                webView.post(() -> webView.loadUrl(target));
+            }
+            return;
+        }
+        if (pendingBubbleCheck) {
+            WebView webView = getBridge() != null ? getBridge().getWebView() : null;
+            if (webView != null) {
+                webView.postDelayed(() -> dispatchNativeClipboardUrl(true), 120);
+            }
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus || !bridgeReady) return;
+        boolean fromBubble = pendingBubbleCheck;
+        pendingBubbleCheck = false;
+        WebView webView = getBridge() != null ? getBridge().getWebView() : null;
         if (webView != null) {
-            webView.post(() -> webView.loadUrl(target));
+            webView.postDelayed(() -> dispatchNativeClipboardUrl(fromBubble), 100);
         }
     }
 
@@ -174,16 +205,50 @@ public class MainActivity extends BridgeActivity {
         );
     }
 
+    private String readClipboardTextSafe() {
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm == null) return "";
+            ClipData clip = cm.getPrimaryClip();
+            if (clip == null || clip.getItemCount() == 0) return "";
+            CharSequence cs = clip.getItemAt(0).coerceToText(this);
+            return cs != null ? cs.toString() : "";
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    private void dispatchNativeClipboardUrl(boolean force) {
+        String raw = readClipboardTextSafe();
+        String url = FloatingBubbleService.extractFirstHttpUrl(raw);
+        if (url == null) return;
+        if (!force && url.equals(lastEmittedClipUrl)) return;
+        lastEmittedClipUrl = url;
+        try {
+            JSONObject ev = new JSONObject();
+            ev.put("type", "clipboard_url");
+            ev.put("url", url);
+            ev.put("fromBubble", force);
+            emitJsEvent(ev);
+        } catch (Exception ignored) {
+        }
+    }
+
     private String resolveShareTargetUrl(Intent intent) {
         if (intent == null) return null;
         String action = intent.getAction();
-        String shared = null;
+        String shared = intent.getStringExtra(FloatingBubbleService.EXTRA_COPIED_URL);
 
-        if (Intent.ACTION_SEND.equals(action)) {
+        if (shared == null && Intent.ACTION_SEND.equals(action)) {
             String text = intent.getStringExtra(Intent.EXTRA_TEXT);
             String subject = intent.getStringExtra(Intent.EXTRA_SUBJECT);
             shared = (text != null && !text.trim().isEmpty()) ? text.trim() : subject;
-        } else if (Intent.ACTION_VIEW.equals(action) && intent.getData() != null) {
+        } else if (shared == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && Intent.ACTION_PROCESS_TEXT.equals(action)) {
+            CharSequence selectedText = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT);
+            if (selectedText != null) {
+                shared = selectedText.toString().trim();
+            }
+        } else if (shared == null && Intent.ACTION_VIEW.equals(action) && intent.getData() != null) {
             String dataUrl = intent.getDataString();
             if (dataUrl != null && (dataUrl.startsWith("http://") || dataUrl.startsWith("https://"))) {
                 shared = dataUrl;
@@ -600,6 +665,68 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public boolean hasNativeMuxer() {
             return true;
+        }
+
+        @JavascriptInterface
+        public int getAndroidSdkInt() {
+            return Build.VERSION.SDK_INT;
+        }
+
+        @JavascriptInterface
+        public boolean canDrawOverlays() {
+            return Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public void requestOverlayPermission() {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(MainActivity.this)) {
+                runOnUiThread(() -> {
+                    Intent intent = new Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:" + getPackageName())
+                    );
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(intent);
+                });
+            }
+        }
+
+        @JavascriptInterface
+        public boolean isFloatingBubbleActive() {
+            return FloatingBubbleService.isRunning;
+        }
+
+        @JavascriptInterface
+        public String startFloatingBubble() {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(MainActivity.this)) {
+                requestOverlayPermission();
+                return "needs_overlay_permission";
+            }
+            if (Build.VERSION.SDK_INT >= 33) {
+                if (ContextCompat.checkSelfPermission(MainActivity.this, "android.permission.POST_NOTIFICATIONS")
+                        != PackageManager.PERMISSION_GRANTED) {
+                    ActivityCompat.requestPermissions(
+                            MainActivity.this,
+                            new String[]{"android.permission.POST_NOTIFICATIONS"},
+                            1002
+                    );
+                }
+            }
+            Intent svc = new Intent(MainActivity.this, FloatingBubbleService.class);
+            svc.setAction(FloatingBubbleService.ACTION_START);
+            ContextCompat.startForegroundService(MainActivity.this, svc);
+            return "started";
+        }
+
+        @JavascriptInterface
+        public void stopFloatingBubble() {
+            Intent svc = new Intent(MainActivity.this, FloatingBubbleService.class);
+            stopService(svc);
+        }
+
+        @JavascriptInterface
+        public String readNativeClipboard() {
+            return readClipboardTextSafe();
         }
 
         @JavascriptInterface

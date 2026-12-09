@@ -23,13 +23,20 @@ def main() -> None:
     )
     manifest_path = android_dir / "app" / "src" / "main" / "AndroidManifest.xml"
 
-    # 1. Copy MainActivity.java with resolved APP_BASE_URL
-    src_java = (root / "android-wrapper" / "MainActivity.java").read_text(encoding="utf-8")
+    # 1. Copy MainActivity.java & FloatingBubbleService.java
+    src_dir = root / "android-wrapper"
+    src_java = (src_dir / "MainActivity.java").read_text(encoding="utf-8")
     java_dest.parent.mkdir(parents=True, exist_ok=True)
     java_dest.write_text(src_java.replace("__EVA_APP_URL__", app_url), encoding="utf-8")
     print(f"Wrote {java_dest}")
 
-    # 2. Patch AndroidManifest.xml with singleTask, Share Target (ACTION_SEND), ACTION_VIEW, and storage permissions
+    bubble_src = src_dir / "FloatingBubbleService.java"
+    if bubble_src.is_file():
+        bubble_dest = java_dest.parent / "FloatingBubbleService.java"
+        bubble_dest.write_text(bubble_src.read_text(encoding="utf-8"), encoding="utf-8")
+        print(f"Wrote {bubble_dest}")
+
+    # 2. Patch AndroidManifest.xml with singleTask, Share Target, PROCESS_TEXT, Overlay/FGS permissions & FloatingBubbleService
     manifest = manifest_path.read_text(encoding="utf-8")
     if 'android:launchMode=' not in manifest:
         if 'android:name=".MainActivity"' in manifest:
@@ -57,6 +64,11 @@ def main() -> None:
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="http" />
                 <data android:scheme="https" />
+            </intent-filter>
+            <intent-filter android:label="Eva Download">
+                <action android:name="android.intent.action.PROCESS_TEXT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
             </intent-filter>"""
     if "android.intent.action.SEND" not in manifest:
         manifest = manifest.replace("</activity>", share_filters + "\n        </activity>", 1)
@@ -64,6 +76,10 @@ def main() -> None:
     perms = (
         '    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />\n'
         '    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />\n'
+        '    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />\n'
+        '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n'
+        '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />\n'
+        '    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n'
     )
     if "WRITE_EXTERNAL_STORAGE" not in manifest:
         manifest = manifest.replace(
@@ -71,6 +87,19 @@ def main() -> None:
             perms + '    <uses-permission android:name="android.permission.INTERNET"',
             1,
         )
+
+    service_decl = """
+        <service
+            android:name="com.eva.download.FloatingBubbleService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Floating quick-download bubble overlay" />
+        </service>"""
+    if "FloatingBubbleService" not in manifest:
+        manifest = manifest.replace("</application>", service_decl + "\n    </application>", 1)
 
     manifest_path.write_text(manifest, encoding="utf-8")
     print(f"Patched {manifest_path}")

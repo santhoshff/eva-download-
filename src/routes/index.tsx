@@ -34,7 +34,16 @@ import {
 import { PLATFORM_LABEL, extractUrl, formatDuration } from "@/lib/media";
 import { recognisedLink, cleanShareUrl } from "@/lib/maglev/videoHosts";
 import { extractLinks } from "@/lib/maglev/linkBatch";
-import { hasNativeHttp } from "@/lib/androidNative";
+import {
+  canDrawOverlays,
+  getAndroidSdkInt,
+  hasFloatingBubbleSupport,
+  hasNativeHttp,
+  isFloatingBubbleActive,
+  readNativeClipboard,
+  startFloatingBubble,
+  stopFloatingBubble,
+} from "@/lib/androidNative";
 import { useClipboardLink } from "@/hooks/use-clipboard-link";
 
 const searchSchema = z.object({
@@ -117,11 +126,57 @@ function Home() {
   const [libFilter, setLibFilter] = useState<"all" | "video" | "audio" | "photo">("all");
   const [backupMsg, setBackupMsg] = useState<string | null>(null);
   const [isNativeApk, setIsNativeApk] = useState(false);
+  const [canBubble, setCanBubble] = useState(false);
+  const [bubbleOn, setBubbleOn] = useState(false);
+  const [bubbleHint, setBubbleHint] = useState<string | null>(null);
+  const [androidSdk, setAndroidSdk] = useState(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    setIsNativeApk(hasNativeHttp());
+    const native = hasNativeHttp();
+    setIsNativeApk(native);
+    if (native) {
+      setCanBubble(hasFloatingBubbleSupport());
+      setBubbleOn(isFloatingBubbleActive());
+      setAndroidSdk(getAndroidSdkInt());
+    }
+    const syncBubble = () => {
+      if (hasNativeHttp()) {
+        setBubbleOn(isFloatingBubbleActive());
+        if (canDrawOverlays()) {
+          setBubbleHint((prev) =>
+            prev?.includes("Display over other apps") ? "Overlay allowed — tap Enable to float the round icon." : prev,
+          );
+        }
+      }
+    };
+    window.addEventListener("focus", syncBubble);
+    return () => window.removeEventListener("focus", syncBubble);
   }, []);
+
+  const toggleBubble = () => {
+    if (!hasFloatingBubbleSupport()) return;
+    if (bubbleOn) {
+      stopFloatingBubble();
+      setBubbleOn(false);
+      setBubbleHint("Floating round icon turned off.");
+      return;
+    }
+    const res = startFloatingBubble();
+    if (res === "needs_overlay_permission") {
+      setBubbleHint('Allow "Display over other apps" in Settings, then return and tap Enable.');
+      setBubbleOn(false);
+    } else if (res === "started") {
+      setBubbleOn(true);
+      setBubbleHint(
+        androidSdk > 0 && androidSdk < 29
+          ? "Round icon active — pulses automatically whenever you copy a link."
+          : "Round icon active over other apps — copy any link, then tap the floating circle.",
+      );
+    } else {
+      setBubbleHint("Update to the latest Eva APK to enable the floating bubble.");
+    }
+  };
 
   const library = useSyncExternalStore(subscribeLibrary, snapshotLibrary, () => EMPTY);
   const prefs = useSyncExternalStore(subscribePrefs, snapshotPrefs, () => SERVER_PREFS);
@@ -191,7 +246,8 @@ function Home() {
 
   const paste = async () => {
     try {
-      const text = await navigator.clipboard.readText();
+      const nativeText = isNativeApk ? readNativeClipboard() : "";
+      const text = nativeText || (await navigator.clipboard.readText());
       setInput(text);
       open(text);
     } catch {
@@ -368,6 +424,38 @@ function Home() {
             ? "That doesn't look like a supported HTTP(S) link."
             : liveLabel || "Videos · Photos · Playlists · HLS/DASH · 18+ sites"}
         </p>
+
+        {isNativeApk && canBubble && (
+          <div className="mt-3 flex items-center justify-between gap-3 rounded-2xl border border-line/15 bg-card/60 px-3.5 py-2.5">
+            <div className="min-w-0 flex-1">
+              <div className="font-mono text-[11px] font-semibold text-ink">
+                Floating Quick Bubble
+              </div>
+              <p className="mt-0.5 font-mono text-[10px] leading-snug text-ink/55">
+                {bubbleHint ??
+                  (bubbleOn
+                    ? androidSdk > 0 && androidSdk < 29
+                      ? "Active over other apps — detects copied links automatically."
+                      : "Active over other apps — copy any link and tap the round Eva icon."
+                    : canDrawOverlays()
+                      ? "Show a small round Eva icon over YouTube, IG, TikTok & browsers."
+                      : "Enable to float a small round Eva icon over other apps.")}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={toggleBubble}
+              className={
+                "shrink-0 rounded-full px-3 py-1.5 font-mono text-[10px] font-semibold uppercase tracking-wide transition-colors " +
+                (bubbleOn
+                  ? "bg-accent text-on-accent"
+                  : "border border-line/25 bg-ink/5 text-ink hover:bg-ink/10")
+              }
+            >
+              {bubbleOn ? "On" : "Enable"}
+            </button>
+          </div>
+        )}
       </section>
 
       {showSubtitlesTool && (
