@@ -9,7 +9,7 @@ on:
       app_url:
         description: "Deployed Eva Download URL wrapped by the Android APK"
         required: false
-        default: "https://eva-download-delta.vercel.app"
+        default: "https://eva-save-main.vercel.app"
 
 permissions:
   contents: write
@@ -50,7 +50,7 @@ jobs:
             URL="${{ vars.EVA_APP_URL }}"
           fi
           if [ -z "$URL" ]; then
-            URL="https://eva-download-delta.vercel.app"
+            URL="https://eva-save-main.vercel.app"
           fi
           echo "app_url=$URL" >> "$GITHUB_OUTPUT"
           echo "Using Eva Download URL: $URL"
@@ -76,6 +76,29 @@ jobs:
             <body><p>Connecting to Eva Download…</p></body>
           </html>
           HTML
+          cat > www/error.html <<'HTML'
+          <!doctype html>
+          <html>
+            <head>
+              <meta charset="utf-8" />
+              <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+              <title>Eva Download — Offline</title>
+              <style>
+                body { margin: 0; font-family: system-ui, sans-serif; background: #f4f1ea; color: #1d1c19; display: grid; place-items: center; min-height: 100vh; padding: 24px; text-align: center; }
+                h1 { font-size: 20px; margin: 0 0 8px; }
+                p { font-size: 14px; opacity: 0.7; margin: 0 0 18px; max-width: 300px; line-height: 1.5; }
+                button { background: #ff5b14; color: #1d1c19; border: 0; border-radius: 999px; padding: 12px 24px; font-weight: 700; font-size: 14px; }
+              </style>
+            </head>
+            <body>
+              <div>
+                <h1>Couldn't reach Eva Download</h1>
+                <p>Check your internet connection and tap below to retry.</p>
+                <button onclick="location.href='${{ steps.config.outputs.app_url }}'">Try again</button>
+              </div>
+            </body>
+          </html>
+          HTML
           cat > capacitor.config.json <<EOF
           {
             "appId": "com.eva.download",
@@ -83,7 +106,8 @@ jobs:
             "webDir": "www",
             "server": {
               "url": "${{ steps.config.outputs.app_url }}",
-              "cleartext": true
+              "cleartext": true,
+              "errorPath": "error.html"
             },
             "android": {
               "allowMixedContent": true

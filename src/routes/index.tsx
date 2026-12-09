@@ -130,6 +130,13 @@ function Home() {
 
   // Web Share Target lands here with ?url / ?text / ?title.
   useEffect(() => {
+    const rawShared = search.text || search.url || search.title || "";
+    const found = extractLinks(rawShared);
+    if (found.length >= 2) {
+      setBatchText(rawShared);
+      navigate({ to: "/", search: {}, replace: true });
+      return;
+    }
     const shared = extractUrl(search.url) ?? extractUrl(search.text) ?? extractUrl(search.title);
     if (shared) {
       setActive(cleanShareUrl(shared));
