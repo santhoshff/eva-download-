@@ -267,6 +267,9 @@ export const getMediaInfo = createServerFn({ method: "POST" })
               id: f.id,
               kind: f.kind,
               label: f.label,
+              height: /(\d{3,4})p/.exec(f.label)?.[1] ? Number(/(\d{3,4})p/.exec(f.label)?.[1]) : undefined,
+              hdr: /hdr/i.test(f.label) || undefined,
+              codec: f.ext === "m4a" ? "aac" : f.ext,
               sizeBytes: f.sizeBytes,
               sizeExact: false,
               ext: f.ext,
@@ -277,6 +280,46 @@ export const getMediaInfo = createServerFn({ method: "POST" })
         }
       } catch (err) {
         console.warn("YouTube extractor error:", err);
+      }
+
+      try {
+        const oe = await fetch(
+          `https://www.youtube.com/oembed?url=${encodeURIComponent(data.url)}&format=json`,
+          { signal: AbortSignal.timeout(4000) },
+        );
+        if (oe.status === 404 || oe.status === 401 || oe.status === 403) {
+          return {
+            url: data.url,
+            platform: "youtube",
+            siteName: "YouTube",
+            title: "Unavailable YouTube video",
+            thumbnail: "",
+            durationSec: 0,
+            formats: [],
+            errorCode: "SITE_UNAVAILABLE",
+            errorMessage: "This YouTube video appears private, deleted, or unavailable.",
+            demo: false,
+          };
+        }
+        if (oe.ok) {
+          const j = (await oe.json()) as { title?: unknown; author_name?: unknown; thumbnail_url?: unknown };
+          return {
+            url: data.url,
+            platform: "youtube",
+            siteName: "YouTube",
+            title: typeof j?.title === "string" ? j.title : "YouTube Video",
+            author: typeof j?.author_name === "string" ? j.author_name : undefined,
+            thumbnail: typeof j?.thumbnail_url === "string" ? j.thumbnail_url : "",
+            durationSec: 0,
+            formats: [],
+            errorCode: "SITE_NEEDS_LOGIN",
+            errorMessage:
+              "YouTube asked for bot verification on the cloud server. Try again or use an external extractor.",
+            demo: false,
+          };
+        }
+      } catch {
+        // ignore oEmbed check errors
       }
     }
 

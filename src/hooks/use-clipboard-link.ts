@@ -18,10 +18,9 @@ export function useClipboardLink() {
   // Track the last URL we already surfaced so we don't open the sheet twice
   // for the same value while the user hasn't dismissed it yet.
   const surfacedRef = useRef<string | null>(null);
+  const dismissedRef = useRef<string | null>(null);
 
   const check = useCallback(async () => {
-    // navigator.clipboard is not available in insecure contexts or when
-    // the document does not have focus on some browsers — guard accordingly.
     if (
       typeof navigator === "undefined" ||
       !navigator.clipboard?.readText ||
@@ -33,7 +32,7 @@ export function useClipboardLink() {
     try {
       const text = await navigator.clipboard.readText();
       const url = extractUrl(text);
-      if (url && url !== surfacedRef.current) {
+      if (url && url !== surfacedRef.current && url !== dismissedRef.current) {
         surfacedRef.current = url;
         setClipboardUrl(url);
       }
@@ -43,7 +42,6 @@ export function useClipboardLink() {
   }, []);
 
   useEffect(() => {
-    // Check immediately on mount.
     void check();
 
     const onVisibility = () => {
@@ -60,8 +58,9 @@ export function useClipboardLink() {
     };
   }, [check]);
 
-  /** Call this when the sheet closes so the same URL can trigger again if re-copied. */
+  /** Remember the dismissed URL so closing the sheet doesn't re-open it until a new URL is copied. */
   const clearClipboardUrl = useCallback(() => {
+    if (surfacedRef.current) dismissedRef.current = surfacedRef.current;
     surfacedRef.current = null;
     setClipboardUrl(null);
   }, []);

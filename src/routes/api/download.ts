@@ -7,6 +7,7 @@ import {
   extractYouTubeId,
   extractViaPiped,
   extractViaCobalt,
+  getGoogleVideoHeaders,
 } from "../../lib/youtube";
 import { streamHlsToReadable } from "../../lib/maglev/streamParser";
 import { isOwnNetworkHost } from "../../lib/maglev/videoHosts";
@@ -115,19 +116,16 @@ export const Route = createFileRoute("/api/download")({
         if (directUrl && directUrl.startsWith("http")) {
           const isGoogleVideo = directUrl.includes("googlevideo.com");
           try {
-            const streamHeaders: Record<string, string> = {
-              "User-Agent":
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-              Accept: "*/*",
-            };
-            if (isGoogleVideo) {
-              streamHeaders["Origin"] = "https://www.youtube.com";
-              streamHeaders["Referer"] = "https://www.youtube.com/";
-            } else {
-              streamHeaders["Referer"] = url;
-            }
             const reqRange = request.headers.get("range");
-            if (reqRange) streamHeaders["Range"] = reqRange;
+            const streamHeaders: Record<string, string> = isGoogleVideo
+              ? getGoogleVideoHeaders(directUrl, reqRange)
+              : {
+                  "User-Agent":
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                  Accept: "*/*",
+                  Referer: url,
+                  ...(reqRange ? { Range: reqRange } : {}),
+                };
 
             const upstream = await fetch(directUrl, { headers: streamHeaders });
             if (upstream.ok && upstream.body) {
@@ -238,18 +236,8 @@ export const Route = createFileRoute("/api/download")({
 
             for (const ytUrl of candidateUrls) {
               try {
-                const isGv = ytUrl.includes("googlevideo.com");
-                const ytHeaders: Record<string, string> = {
-                  "User-Agent":
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                  Accept: "*/*",
-                };
-                if (isGv) {
-                  ytHeaders["Origin"] = "https://www.youtube.com";
-                  ytHeaders["Referer"] = "https://www.youtube.com/";
-                }
                 const reqRange = request.headers.get("range");
-                if (reqRange) ytHeaders["Range"] = reqRange;
+                const ytHeaders = getGoogleVideoHeaders(ytUrl, reqRange);
 
                 const ytRes = await fetch(ytUrl, { headers: ytHeaders });
                 if (ytRes.ok && ytRes.body) {

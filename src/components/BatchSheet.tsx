@@ -5,6 +5,12 @@ import { addToLibrary, findSavedByUrl } from "@/lib/library";
 import { extractLinks, type FoundLink } from "@/lib/maglev/linkBatch";
 import { PLATFORM_LABEL, detectPlatform } from "@/lib/media";
 import { saveBlob } from "@/lib/saveFile";
+import {
+  downloadUrlNatively,
+  extractYouTubeOnDevice,
+  hasNativeDirectDownloader,
+  hasNativeHttp,
+} from "@/lib/androidNative";
 
 interface Props {
   initialText: string;
@@ -77,7 +83,11 @@ export function BatchSheet({ initialText, onClose, onOpenSingle }: Props) {
       if (cancelRef.current) break;
       setStatuses((s) => ({ ...s, [item.key]: { state: "reading", note: "Reading link…" } }));
       try {
-        const media = await fetchInfo({ data: { url: item.url } });
+        const media =
+          hasNativeHttp() && detectPlatform(item.url) === "youtube"
+            ? (await extractYouTubeOnDevice(item.url).catch(() => null)) ??
+              (await fetchInfo({ data: { url: item.url } }))
+            : await fetchInfo({ data: { url: item.url } });
         if (cancelRef.current) break;
 
         if (
@@ -105,7 +115,7 @@ export function BatchSheet({ initialText, onClose, onOpenSingle }: Props) {
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const blob = await res.blob();
           const fileName = safeFileName(media.title, photo.ext);
-          triggerBlobDownload(blob, fileName);
+          await triggerBlobDownload(blob, fileName);
           addToLibrary({
             url: media.url,
             title: media.title,
@@ -135,22 +145,50 @@ export function BatchSheet({ initialText, onClose, onOpenSingle }: Props) {
           [item.key]: { state: "downloading", note: `Downloading ${chosen.label}…` },
         }));
 
-        const directParam = chosen.directUrl
-          ? `&directUrl=${encodeURIComponent(chosen.directUrl)}`
-          : "";
-        const streamParam = chosen.streamKind
-          ? `&streamKind=${encodeURIComponent(chosen.streamKind)}`
-          : "";
-        const res = await fetch(
-          `/api/download?url=${encodeURIComponent(media.url)}&format=${encodeURIComponent(chosen.id)}${directParam}${streamParam}`,
-        );
-        if (!res.ok) {
-          const body = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-          throw new Error(body.error || `HTTP ${res.status}`);
-        }
-        const blob = await res.blob();
         const fileName = safeFileName(media.title, chosen.ext);
-        triggerBlobDownload(blob, fileName);
+        let savedSize = chosen.sizeBytes;
+        let savedByNative = false;
+        if (chosen.directUrl && !chosen.streamKind && hasNativeDirectDownloader()) {
+          try {
+            const mimeType =
+              chosen.kind === "audio"
+                ? chosen.ext === "webm"
+                  ? "audio/webm"
+                  : chosen.ext === "mp3"
+                    ? "audio/mpeg"
+                    : "audio/mp4"
+                : "video/mp4";
+            const out = await downloadUrlNatively(
+              chosen.directUrl,
+              media.url,
+              fileName,
+              mimeType,
+              () => {},
+            );
+            savedSize = out.sizeBytes || savedSize;
+            savedByNative = true;
+          } catch {
+            // Fall through to server proxy
+          }
+        }
+        if (!savedByNative) {
+          const directParam = chosen.directUrl
+            ? `&directUrl=${encodeURIComponent(chosen.directUrl)}`
+            : "";
+          const streamParam = chosen.streamKind
+            ? `&streamKind=${encodeURIComponent(chosen.streamKind)}`
+            : "";
+          const res = await fetch(
+            `/api/download?url=${encodeURIComponent(media.url)}&format=${encodeURIComponent(chosen.id)}${directParam}${streamParam}`,
+          );
+          if (!res.ok) {
+            const body = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+            throw new Error(body.error || `HTTP ${res.status}`);
+          }
+          const blob = await res.blob();
+          savedSize = blob.size || savedSize;
+          await triggerBlobDownload(blob, fileName);
+        }
         addToLibrary({
           url: media.url,
           title: media.title,
@@ -159,7 +197,7 @@ export function BatchSheet({ initialText, onClose, onOpenSingle }: Props) {
           kind: chosen.kind,
           formatLabel: chosen.label,
           durationSec: media.durationSec,
-          sizeBytes: blob.size || chosen.sizeBytes,
+          sizeBytes: savedSize,
           fileName,
           demo: false,
         });

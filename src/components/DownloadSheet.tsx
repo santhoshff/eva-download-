@@ -7,8 +7,10 @@ import { addToLibrary, findSavedByUrl, updateLibraryItem } from "@/lib/library";
 import { formatEta, formatSpeed, sizeLabel } from "@/lib/maglev/format";
 import {
   PLATFORM_LABEL,
+  detectPlatform,
   formatBytes,
   formatDuration,
+  isPlaylistRequest,
   type DownloadMode,
   type MediaFormat,
   type MediaInfo,
@@ -16,6 +18,12 @@ import {
 } from "@/lib/media";
 import { SubtitlePanel } from "./SubtitlePanel";
 import { saveBlob } from "@/lib/saveFile";
+import {
+  downloadUrlNatively,
+  extractYouTubeOnDevice,
+  hasNativeDirectDownloader,
+  hasNativeHttp,
+} from "@/lib/androidNative";
 
 type Stage =
   | { kind: "ready" }
@@ -49,7 +57,13 @@ export function DownloadSheet({ url, onClose }: Props) {
   const fetchInfo = useServerFn(getMediaInfo);
   const info = useQuery({
     queryKey: ["media-info", url],
-    queryFn: () => fetchInfo({ data: { url } }),
+    queryFn: async () => {
+      if (hasNativeHttp() && detectPlatform(url) === "youtube" && !isPlaylistRequest(url)) {
+        const onDevice = await extractYouTubeOnDevice(url).catch(() => null);
+        if (onDevice) return onDevice;
+      }
+      return fetchInfo({ data: { url } });
+    },
     retry: false,
     staleTime: 5 * 60_000,
   });
@@ -142,6 +156,46 @@ export function DownloadSheet({ url, onClose }: Props) {
     notePrefix?: string,
   ) => {
     const fileName = safeFileName(media.title, fmt.ext);
+
+    // 1. Inside Android APK: stream direct CDN URL directly to Downloads/Eva (no Vercel timeout/size limit)
+    if (fmt.directUrl && !fmt.streamKind && hasNativeDirectDownloader()) {
+      const mimeType =
+        fmt.kind === "audio"
+          ? fmt.ext === "webm"
+            ? "audio/webm"
+            : fmt.ext === "mp3"
+              ? "audio/mpeg"
+              : "audio/mp4"
+          : "video/mp4";
+      try {
+        const res = await downloadUrlNatively(
+          fmt.directUrl,
+          media.url,
+          fileName,
+          mimeType,
+          (received, totalBytes, speedBps) => {
+            const total = totalBytes || fmt.sizeBytes;
+            const etaSec =
+              total && total > received && speedBps > 0 ? (total - received) / speedBps : undefined;
+            setStage({
+              kind: "downloading",
+              received,
+              total,
+              pct: total ? Math.min(99, (received / total) * 100) : 0,
+              speedBps,
+              etaSec,
+              note: notePrefix,
+            });
+          },
+          controller.signal,
+        );
+        return { fileName: res.fileName, sizeBytes: res.sizeBytes };
+      } catch (nativeErr) {
+        if ((nativeErr as Error).name === "AbortError") throw nativeErr;
+        // Fall through to server proxy if direct CDN rejected or needed server fallback
+      }
+    }
+
     const directParam = fmt.directUrl ? `&directUrl=${encodeURIComponent(fmt.directUrl)}` : "";
     const streamParam = fmt.streamKind ? `&streamKind=${encodeURIComponent(fmt.streamKind)}` : "";
 
@@ -239,7 +293,10 @@ export function DownloadSheet({ url, onClose }: Props) {
             received: sumBytes,
             note: `Item ${i + 1}/${picked.length}: ${entry.title}`,
           });
-          const itemMedia = await fetchInfo({ data: { url: entry.url } });
+          const itemMedia = hasNativeHttp()
+            ? (await extractYouTubeOnDevice(entry.url).catch(() => null)) ??
+              (await fetchInfo({ data: { url: entry.url } }))
+            : await fetchInfo({ data: { url: entry.url } });
           const fmt =
             itemMedia.formats.find((f) => f.kind === playlistPref) ?? itemMedia.formats[0];
           if (!fmt) continue;
@@ -659,10 +716,14 @@ export function DownloadSheet({ url, onClose }: Props) {
                     </span>
                   </div>
                   <div className="mt-2 h-[3px] w-full overflow-hidden rounded-full bg-ink/10">
-                    <div
-                      className="h-full rounded-full bg-ink transition-[width] duration-100 ease-linear"
-                      style={{ width: stage.kind === "downloading" ? `${stage.pct}%` : "0%" }}
-                    />
+                    {stage.kind === "downloading" && stage.pct <= 0 ? (
+                      <div className="h-full w-2/5 animate-pulse rounded-full bg-ink" />
+                    ) : (
+                      <div
+                        className="h-full rounded-full bg-ink transition-[width] duration-100 ease-linear"
+                        style={{ width: stage.kind === "downloading" ? `${stage.pct}%` : "0%" }}
+                      />
+                    )}
                   </div>
                 </div>
 

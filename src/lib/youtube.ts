@@ -1,5 +1,21 @@
 import { Innertube, ClientType, Platform } from "youtubei.js";
 import { spawn } from "node:child_process";
+import {
+  ANDROID_VR_UA,
+  ANDROID_YT_UA,
+  IOS_YT_UA,
+  WEB_YT_UA,
+  extractYouTubeId,
+  getGoogleVideoHeaders,
+} from "./youtubeConstants";
+export {
+  ANDROID_VR_UA,
+  ANDROID_YT_UA,
+  IOS_YT_UA,
+  WEB_YT_UA,
+  extractYouTubeId,
+  getGoogleVideoHeaders,
+};
 
 // Enable JavaScript evaluator on Platform shim so signature ciphers can be deciphered if needed
 if (typeof Platform !== "undefined" && Platform?.shim) {
@@ -157,31 +173,6 @@ export async function getInnertube(): Promise<Innertube> {
   return getTvInnertube().catch(() => getAndroidInnertube());
 }
 
-export function extractYouTubeId(url: string): string | null {
-  try {
-    const parsed = new URL(url);
-    if (parsed.hostname.includes("youtu.be")) {
-      return parsed.pathname.slice(1).split("?")[0]?.split("/")[0] || null;
-    }
-    if (parsed.pathname.includes("/shorts/")) {
-      return parsed.pathname.split("/shorts/")[1]?.split("?")[0]?.split("/")[0] || null;
-    }
-    if (parsed.pathname.includes("/embed/")) {
-      return parsed.pathname.split("/embed/")[1]?.split("?")[0]?.split("/")[0] || null;
-    }
-    if (parsed.pathname.includes("/live/")) {
-      return parsed.pathname.split("/live/")[1]?.split("?")[0]?.split("/")[0] || null;
-    }
-    if (parsed.searchParams.has("v")) {
-      return parsed.searchParams.get("v");
-    }
-  } catch {}
-  const match = url.match(
-    /(?:youtu\.be\/|watch\?v=|shorts\/|embed\/|live\/)([a-zA-Z0-9_-]{6,12})/i,
-  );
-  return match && match[1] ? match[1] : null;
-}
-
 export interface YouTubeFormat {
   id: string;
   kind: "video" | "audio";
@@ -189,6 +180,7 @@ export interface YouTubeFormat {
   sizeBytes?: number | undefined;
   ext: string;
   directUrl?: string | undefined;
+  streamKind?: "hls" | undefined;
 }
 
 export interface YouTubeMedia {
@@ -543,6 +535,184 @@ async function extractViaLocalYtDlp(url: string, videoId: string): Promise<YouTu
   });
 }
 
+async function extractViaDirectInnertube(videoId: string): Promise<YouTubeMedia | null> {
+  const fetchPlayer = async (
+    context: Record<string, unknown>,
+    ua: string,
+  ): Promise<any | null> => {
+    try {
+      const res = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "User-Agent": ua },
+        body: JSON.stringify({
+          context,
+          videoId,
+          contentCheckOk: true,
+          racyCheckOk: true,
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) return null;
+      return await res.json();
+    } catch {
+      return null;
+    }
+  };
+
+  const [vrJson, iosJson] = await Promise.all([
+    fetchPlayer(
+      {
+        client: {
+          clientName: "ANDROID_VR",
+          clientVersion: "1.60.19",
+          deviceMake: "Oculus",
+          deviceModel: "Quest 3",
+          androidSdkVersion: 32,
+          osName: "Android",
+          osVersion: "12L",
+          hl: "en",
+          gl: "US",
+        },
+      },
+      ANDROID_VR_UA,
+    ),
+    fetchPlayer(
+      {
+        client: {
+          clientName: "IOS",
+          clientVersion: "20.03.02",
+          deviceMake: "Apple",
+          deviceModel: "iPhone16,2",
+          osName: "iPhone",
+          osVersion: "18.2.0.22C152",
+          hl: "en",
+          gl: "US",
+        },
+      },
+      IOS_YT_UA,
+    ),
+  ]);
+
+  const active =
+    vrJson?.playabilityStatus?.status === "OK"
+      ? vrJson
+      : iosJson?.playabilityStatus?.status === "OK"
+        ? iosJson
+        : null;
+  if (!active) return null;
+
+  const details = active.videoDetails || vrJson?.videoDetails || iosJson?.videoDetails || {};
+  const title = typeof details.title === "string" && details.title.trim() ? details.title : "YouTube Video";
+  const author = typeof details.author === "string" && details.author.trim() ? details.author : "YouTube Creator";
+  const durationSec = Math.round(Number(details.lengthSeconds) || 0);
+  const thumbs: any[] = details.thumbnail?.thumbnails || [];
+  const thumbnail =
+    (typeof thumbs[thumbs.length - 1]?.url === "string" ? thumbs[thumbs.length - 1].url : "") ||
+    `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+
+  const formats: YouTubeFormat[] = [];
+  const seenLabels = new Set<string>();
+
+  // 1. Progressive MP4 (Video + Audio combined) from ANDROID_VR
+  const progList: any[] = Array.isArray(vrJson?.streamingData?.formats)
+    ? vrJson.streamingData.formats
+    : [];
+  for (const f of progList) {
+    if (typeof f?.url !== "string") continue;
+    const h = Number(f.height || 360);
+    const qLabel = typeof f.qualityLabel === "string" ? f.qualityLabel : `${h}p`;
+    const key = `prog-${qLabel}`;
+    if (seenLabels.has(key)) continue;
+    seenLabels.add(key);
+    formats.push({
+      id: `yt-prog-${f.itag || qLabel}`,
+      kind: "video",
+      label: `${qLabel} (MP4 · Video + Audio)`,
+      sizeBytes: Number(f.contentLength) || (durationSec ? Math.round((durationSec / 60) * 10 * 1024 * 1024) : undefined),
+      ext: "mp4",
+      directUrl: f.url,
+    });
+  }
+
+  // 2. Audio-only streams (M4A / WebM Opus) from ANDROID_VR or IOS
+  const allAdaptive: any[] = [
+    ...(Array.isArray(vrJson?.streamingData?.adaptiveFormats) ? vrJson.streamingData.adaptiveFormats : []),
+    ...(Array.isArray(iosJson?.streamingData?.adaptiveFormats) ? iosJson.streamingData.adaptiveFormats : []),
+  ];
+
+  const audioSorted = allAdaptive
+    .filter((f) => typeof f?.url === "string" && String(f?.mimeType || "").startsWith("audio/"))
+    .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
+
+  const seenAudio = new Set<string>();
+  for (const af of audioSorted) {
+    const mime = String(af.mimeType || "").toLowerCase();
+    const isOpus = mime.includes("opus") || mime.includes("webm");
+    const kbps = Math.round(Number(af.bitrate || 0) / 1000) || (isOpus ? 160 : 128);
+    const ext = isOpus ? "webm" : "m4a";
+    const key = `${ext}-${Math.round(kbps / 16)}`;
+    if (seenAudio.has(key)) continue;
+    seenAudio.add(key);
+    formats.push({
+      id: `yt-audio-${af.itag || key}`,
+      kind: "audio",
+      label: `${kbps} kbps (${ext.toUpperCase()})`,
+      sizeBytes: Number(af.contentLength) || (durationSec ? Math.round((kbps * 1000 * durationSec) / 8) : undefined),
+      ext,
+      directUrl: af.url,
+    });
+    if (seenAudio.size >= 3) break;
+  }
+
+  // 3. Adaptive HD video-only streams (marked honestly so user knows they lack audio unless muxed)
+  const videoOnly = allAdaptive
+    .filter((f) => typeof f?.url === "string" && String(f?.mimeType || "").startsWith("video/mp4"))
+    .sort((a, b) => Number(b.height || 0) - Number(a.height || 0));
+
+  for (const vf of videoOnly) {
+    const h = Number(vf.height || 0);
+    if (h < 720) continue;
+    const qLabel = typeof vf.qualityLabel === "string" ? vf.qualityLabel : `${h}p`;
+    const key = `vo-${h}`;
+    if (seenLabels.has(key)) continue;
+    seenLabels.add(key);
+    formats.push({
+      id: `yt-hd-${vf.itag || h}`,
+      kind: "video",
+      label: `${qLabel} (Video only · No audio)`,
+      sizeBytes: Number(vf.contentLength) || undefined,
+      ext: "mp4",
+      directUrl: vf.url,
+    });
+    if (seenLabels.size >= 5) break;
+  }
+
+  // 4. Fallback audio from progressive stream if adaptive audio wasn't found
+  if (!formats.some((f) => f.kind === "audio") && formats[0]?.directUrl) {
+    formats.push({
+      id: "yt-audio-prog",
+      kind: "audio",
+      label: "Original Audio (M4A)",
+      sizeBytes: durationSec ? Math.round((durationSec / 60) * 1.5 * 1024 * 1024) : undefined,
+      ext: "m4a",
+      directUrl: formats[0].directUrl,
+    });
+  }
+
+  if (formats.length === 0) return null;
+
+  return {
+    id: videoId,
+    title,
+    author,
+    thumbnail,
+    durationSec: durationSec || 60,
+    formats,
+    directVideoUrl: formats.find((f) => f.kind === "video")?.directUrl,
+    directAudioUrl: formats.find((f) => f.kind === "audio")?.directUrl,
+  };
+}
+
 export async function extractYouTube(url: string): Promise<YouTubeMedia | null> {
   const videoId = extractYouTubeId(url);
   if (!videoId) {
@@ -594,7 +764,17 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
     }
   }
 
-  // 2. Primary: Multi-Client Innertube Extraction (TV_EMBEDDED + Android + iOS with deciphering)
+  // 2. Fast Direct Innertube (ANDROID_VR + IOS) — avoids signature cipher & handles Shorts
+  try {
+    const directResult = await extractViaDirectInnertube(videoId);
+    if (directResult && directResult.formats.some((f) => f.directUrl)) {
+      return directResult;
+    }
+  } catch (err) {
+    console.warn("[YouTube Extraction] Direct Innertube warning:", err);
+  }
+
+  // 3. Innertube.js Multi-Client Extraction (TV_EMBEDDED + Android + iOS with deciphering)
   try {
     const [tvYt, androidYt, iosYt] = await Promise.all([
       getTvInnertube().catch(() => null),
@@ -625,17 +805,17 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
       const seenLabels = new Set<string>();
 
       // Progressive video formats (contains BOTH video and audio)
-      const progFormats = [
-        ...(tvInfo?.streaming_data?.formats || []),
-        ...(androidInfo?.streaming_data?.formats || []),
+      const progPairs: Array<{ f: any; player: any }> = [
+        ...(tvInfo?.streaming_data?.formats || []).map((f: any) => ({ f, player: tvYt?.session?.player })),
+        ...(androidInfo?.streaming_data?.formats || []).map((f: any) => ({ f, player: androidYt?.session?.player })),
       ];
 
-      for (const f of progFormats) {
-        const directUrl = await decipherFormatUrl(f, activeYt.session?.player);
+      for (const { f, player } of progPairs) {
+        const directUrl = await decipherFormatUrl(f, player);
         if (directUrl) {
           const height = f.height || (f.quality_label ? parseInt(f.quality_label, 10) : 360);
           const label = f.quality_label || `${height}p`;
-          const displayLabel = `${label} (MP4 Video)`;
+          const displayLabel = `${label} (MP4 · Video + Audio)`;
           if (!seenLabels.has(label)) {
             seenLabels.add(label);
             formats.push({
@@ -651,14 +831,18 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
         }
       }
 
-      // Adaptive HD video formats (1080p, 720p)
-      const adaptiveVideo = [
-        ...(iosInfo?.streaming_data?.adaptive_formats || []),
-        ...(tvInfo?.streaming_data?.adaptive_formats || []),
-      ].filter((a: any) => a?.has_video && !a?.has_audio);
+      // Adaptive HD video-only formats (marked honestly)
+      const adaptiveVideo: Array<{ f: any; player: any }> = [
+        ...(iosInfo?.streaming_data?.adaptive_formats || [])
+          .filter((a: any) => a?.has_video && !a?.has_audio)
+          .map((f: any) => ({ f, player: iosYt?.session?.player })),
+        ...(tvInfo?.streaming_data?.adaptive_formats || [])
+          .filter((a: any) => a?.has_video && !a?.has_audio)
+          .map((f: any) => ({ f, player: tvYt?.session?.player })),
+      ];
 
-      for (const f of adaptiveVideo) {
-        const directUrl = await decipherFormatUrl(f, activeYt.session?.player);
+      for (const { f, player } of adaptiveVideo) {
+        const directUrl = await decipherFormatUrl(f, player);
         if (directUrl) {
           const height = f.height || (f.quality_label ? parseInt(f.quality_label, 10) : 0);
           const label = f.quality_label || (height ? `${height}p` : "HD Video");
@@ -667,7 +851,7 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
             formats.push({
               id: `yt-hd-${f.itag || label}`,
               kind: "video",
-              label: `${label} (HD Video)`,
+              label: `${label} (Video only · No audio)`,
               sizeBytes:
                 Number(f.content_length) || Math.round((durationSec / 60) * 20 * 1024 * 1024),
               ext: "mp4",
@@ -678,14 +862,20 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
       }
 
       // Audio formats
-      const adaptiveAudio = [
-        ...(iosInfo?.streaming_data?.adaptive_formats || []),
-        ...(androidInfo?.streaming_data?.adaptive_formats || []),
-        ...(tvInfo?.streaming_data?.adaptive_formats || []),
-      ].filter((a: any) => a?.has_audio && !a?.has_video);
+      const adaptiveAudio: Array<{ f: any; player: any }> = [
+        ...(iosInfo?.streaming_data?.adaptive_formats || [])
+          .filter((a: any) => a?.has_audio && !a?.has_video)
+          .map((f: any) => ({ f, player: iosYt?.session?.player })),
+        ...(androidInfo?.streaming_data?.adaptive_formats || [])
+          .filter((a: any) => a?.has_audio && !a?.has_video)
+          .map((f: any) => ({ f, player: androidYt?.session?.player })),
+        ...(tvInfo?.streaming_data?.adaptive_formats || [])
+          .filter((a: any) => a?.has_audio && !a?.has_video)
+          .map((f: any) => ({ f, player: tvYt?.session?.player })),
+      ];
 
-      for (const af of adaptiveAudio) {
-        const directUrl = await decipherFormatUrl(af, activeYt.session?.player);
+      for (const { f: af, player } of adaptiveAudio) {
+        const directUrl = await decipherFormatUrl(af, player);
         if (directUrl) {
           const isHigh = (af.bitrate || 0) > 80000;
           formats.push({
@@ -701,9 +891,7 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
         }
       }
 
-      // Fallback audio from progressive stream if needed
-      const hasAudio = formats.some((f) => f.kind === "audio");
-      if (!hasAudio && formats[0]?.directUrl) {
+      if (!formats.some((f) => f.kind === "audio") && formats[0]?.directUrl) {
         formats.push({
           id: "yt-audio-prog",
           kind: "audio",
@@ -715,9 +903,6 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
       }
 
       if (formats.some((f) => f.directUrl)) {
-        console.log(
-          `[YouTube Extraction] Innertube multi-client succeeded: ${formats.length} formats for ${videoId}`,
-        );
         return {
           id: videoId,
           title,
@@ -734,85 +919,29 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
     console.warn("[YouTube Extraction] Innertube extraction warning:", err);
   }
 
-  // 3. Fallback: Piped API multi-instance network
+  // 4. Fallback: Piped API multi-instance network
   try {
-    console.log(`[YouTube Extraction] Trying Piped fallback for ${videoId}...`);
     const pipedResult = await extractViaPiped(videoId);
-    if (pipedResult && pipedResult.formats.some((f) => f.directUrl)) {
-      return pipedResult;
-    }
-  } catch (err) {
-    console.warn("[YouTube Extraction] Piped fallback error:", err);
-  }
+    if (pipedResult && pipedResult.formats.some((f) => f.directUrl)) return pipedResult;
+  } catch {}
 
-  // 4. Fallback: Invidious API multi-instance network
+  // 5. Fallback: Invidious API multi-instance network
   try {
-    console.log(`[YouTube Extraction] Trying Invidious fallback for ${videoId}...`);
     const invidiousResult = await extractViaInvidious(videoId);
-    if (invidiousResult && invidiousResult.formats.some((f) => f.directUrl)) {
-      return invidiousResult;
-    }
-  } catch (err) {
-    console.warn("[YouTube Extraction] Invidious fallback error:", err);
-  }
+    if (invidiousResult && invidiousResult.formats.some((f) => f.directUrl)) return invidiousResult;
+  } catch {}
 
-  // 5. Fallback: Cobalt API network
+  // 6. Fallback: Cobalt API network
   try {
-    console.log(`[YouTube Extraction] Trying Cobalt fallback for ${videoId}...`);
     const cobaltResult = await extractViaCobalt(url, videoId);
-    if (cobaltResult && cobaltResult.formats.some((f) => f.directUrl)) {
-      return cobaltResult;
-    }
-  } catch (err) {
-    console.warn("[YouTube Extraction] Cobalt fallback error:", err);
-  }
+    if (cobaltResult && cobaltResult.formats.some((f) => f.directUrl)) return cobaltResult;
+  } catch {}
 
-  // 6. Fallback: Local python yt-dlp if available
+  // 7. Fallback: Local python yt-dlp if available
   try {
-    console.log(`[YouTube Extraction] Trying local yt-dlp fallback for ${videoId}...`);
     const ytdlpResult = await extractViaLocalYtDlp(url, videoId);
-    if (ytdlpResult && ytdlpResult.formats.length > 0) {
-      return ytdlpResult;
-    }
-  } catch (err) {
-    console.warn("[YouTube Extraction] Local yt-dlp fallback error:", err);
-  }
-
-  // 7. Last resort: YouTube oEmbed metadata
-  try {
-    console.log(`[YouTube Extraction] Trying oEmbed fallback for metadata (${videoId})...`);
-    const res = await fetch(
-      `https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`,
-    );
-    if (res.ok) {
-      const oembed = (await res.json()) as any;
-      return {
-        id: videoId,
-        title: (oembed?.title as string) || "YouTube Video",
-        author: (oembed?.author_name as string) || "YouTube Creator",
-        thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-        durationSec: 180,
-        formats: [
-          {
-            id: "yt-360p",
-            kind: "video",
-            label: "360p (MP4 Video)",
-            sizeBytes: 15 * 1024 * 1024,
-            ext: "mp4",
-          },
-          {
-            id: "yt-audio",
-            kind: "audio",
-            label: "Original Audio (M4A)",
-            sizeBytes: 3 * 1024 * 1024,
-            ext: "m4a",
-          },
-        ],
-      };
-    }
-  } catch (err) {
-    console.warn("[YouTube Extraction] oEmbed fallback error:", err);
-  }
+    if (ytdlpResult && ytdlpResult.formats.some((f) => f.directUrl)) return ytdlpResult;
+  } catch {}
 
   return null;
 }

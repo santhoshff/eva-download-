@@ -24,14 +24,24 @@ import androidx.core.content.ContextCompat;
 
 import com.getcapacitor.BridgeActivity;
 
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.Iterator;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends BridgeActivity {
     private static final String APP_BASE_URL = "__EVA_APP_URL__";
@@ -53,6 +63,8 @@ public class MainActivity extends BridgeActivity {
     }
 
     private final Map<String, PendingSave> activeSaves = new ConcurrentHashMap<>();
+    private final Map<String, AtomicBoolean> activeDownloadCancels = new ConcurrentHashMap<>();
+    private final ExecutorService bgExecutor = Executors.newFixedThreadPool(4);
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -60,6 +72,19 @@ public class MainActivity extends BridgeActivity {
         ensureLegacyStoragePermission();
         setupWebViewBridge();
         handleIncomingIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIncomingIntent(intent);
+    }
+
+    @Override
+    public void onDestroy() {
+        bgExecutor.shutdownNow();
+        super.onDestroy();
     }
 
     private void ensureLegacyStoragePermission() {
@@ -73,13 +98,6 @@ public class MainActivity extends BridgeActivity {
                 );
             }
         }
-    }
-
-    @Override
-    protected void onNewIntent(Intent intent) {
-        super.onNewIntent(intent);
-        setIntent(intent);
-        handleIncomingIntent(intent);
     }
 
     private void setupWebViewBridge() {
@@ -111,6 +129,19 @@ public class MainActivity extends BridgeActivity {
         });
     }
 
+    private void emitJsEvent(JSONObject payload) {
+        if (getBridge() == null) return;
+        WebView webView = getBridge().getWebView();
+        if (webView == null) return;
+        String quoted = JSONObject.quote(payload.toString());
+        webView.post(() ->
+                webView.evaluateJavascript(
+                        "window.__evaNativeEvent && window.__evaNativeEvent(" + quoted + ");",
+                        null
+                )
+        );
+    }
+
     private void handleIncomingIntent(Intent intent) {
         if (intent == null) return;
         String action = intent.getAction();
@@ -140,45 +171,246 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    private PendingSave createDownloadTarget(String rawFileName, String rawMimeType) throws Exception {
+        String fileName = (rawFileName == null || rawFileName.trim().isEmpty())
+                ? "eva-download"
+                : rawFileName.replaceAll("[\\\\/:*?\"<>|]+", "_").trim();
+        String mimeType = (rawMimeType == null || rawMimeType.trim().isEmpty())
+                ? "application/octet-stream"
+                : rawMimeType;
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ContentResolver resolver = getContentResolver();
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
+            values.put(MediaStore.Downloads.MIME_TYPE, mimeType);
+            values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Eva");
+            values.put(MediaStore.Downloads.IS_PENDING, 1);
+
+            Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            if (uri == null) return null;
+            OutputStream os = resolver.openOutputStream(uri);
+            if (os == null) return null;
+            return new PendingSave(os, uri, null, fileName, mimeType);
+        } else {
+            File dir = new File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    "Eva"
+            );
+            if (!dir.exists()) {
+                dir.mkdirs();
+            }
+            File outFile = new File(dir, fileName);
+            OutputStream os = new FileOutputStream(outFile);
+            return new PendingSave(os, null, outFile, fileName, mimeType);
+        }
+    }
+
+    private void finalizeDownloadTarget(PendingSave pending) throws Exception {
+        pending.stream.flush();
+        pending.stream.close();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && pending.mediaUri != null) {
+            ContentValues done = new ContentValues();
+            done.put(MediaStore.Downloads.IS_PENDING, 0);
+            getContentResolver().update(pending.mediaUri, done, null, null);
+        } else if (pending.legacyFile != null) {
+            MediaScannerConnection.scanFile(
+                    MainActivity.this,
+                    new String[]{pending.legacyFile.getAbsolutePath()},
+                    new String[]{pending.mimeType},
+                    null
+            );
+        }
+        runOnUiThread(() ->
+                Toast.makeText(MainActivity.this, "Saved to Downloads/Eva/" + pending.fileName, Toast.LENGTH_SHORT).show()
+        );
+    }
+
+    private void discardDownloadTarget(PendingSave pending) {
+        if (pending == null) return;
+        try {
+            pending.stream.close();
+        } catch (Exception ignored) {
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && pending.mediaUri != null) {
+            try {
+                getContentResolver().delete(pending.mediaUri, null, null);
+            } catch (Exception ignored) {
+            }
+        } else if (pending.legacyFile != null && pending.legacyFile.exists()) {
+            pending.legacyFile.delete();
+        }
+    }
+
     public class EvaDownloadBridge {
         @JavascriptInterface
-        public String beginSave(String rawFileName, String rawMimeType) {
-            String fileName = (rawFileName == null || rawFileName.trim().isEmpty())
-                    ? "eva-download"
-                    : rawFileName.replaceAll("[\\\\/:*?\"<>|]+", "_").trim();
-            String mimeType = (rawMimeType == null || rawMimeType.trim().isEmpty())
-                    ? "application/octet-stream"
-                    : rawMimeType;
-            String token = UUID.randomUUID().toString();
+        public void httpRequestAsync(String reqId, String urlStr, String method, String headersJson, String body) {
+            bgExecutor.execute(() -> {
+                HttpURLConnection conn = null;
+                JSONObject out = new JSONObject();
+                try {
+                    out.put("type", "http");
+                    out.put("reqId", reqId);
+                    URL url = new URL(urlStr);
+                    conn = (HttpURLConnection) url.openConnection();
+                    conn.setRequestMethod(method != null && !method.isEmpty() ? method : "GET");
+                    conn.setConnectTimeout(12_000);
+                    conn.setReadTimeout(15_000);
+                    conn.setInstanceFollowRedirects(true);
 
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    ContentResolver resolver = getContentResolver();
-                    ContentValues values = new ContentValues();
-                    values.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
-                    values.put(MediaStore.Downloads.MIME_TYPE, mimeType);
-                    values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Eva");
-                    values.put(MediaStore.Downloads.IS_PENDING, 1);
-
-                    Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-                    if (uri == null) return "";
-                    OutputStream os = resolver.openOutputStream(uri);
-                    if (os == null) return "";
-                    activeSaves.put(token, new PendingSave(os, uri, null, fileName, mimeType));
-                    return token;
-                } else {
-                    File dir = new File(
-                            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                            "Eva"
-                    );
-                    if (!dir.exists()) {
-                        dir.mkdirs();
+                    if (headersJson != null && !headersJson.isEmpty()) {
+                        JSONObject hdrs = new JSONObject(headersJson);
+                        Iterator<String> keys = hdrs.keys();
+                        while (keys.hasNext()) {
+                            String k = keys.next();
+                            conn.setRequestProperty(k, hdrs.optString(k, ""));
+                        }
                     }
-                    File outFile = new File(dir, fileName);
-                    OutputStream os = new FileOutputStream(outFile);
-                    activeSaves.put(token, new PendingSave(os, null, outFile, fileName, mimeType));
-                    return token;
+
+                    if ("POST".equalsIgnoreCase(method) && body != null) {
+                        conn.setDoOutput(true);
+                        byte[] raw = body.getBytes(StandardCharsets.UTF_8);
+                        conn.setFixedLengthStreamingMode(raw.length);
+                        try (OutputStream os = conn.getOutputStream()) {
+                            os.write(raw);
+                        }
+                    }
+
+                    int code = conn.getResponseCode();
+                    InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                    if (is != null) {
+                        byte[] buf = new byte[16 * 1024];
+                        int n;
+                        int total = 0;
+                        while ((n = is.read(buf)) != -1 && total < 4 * 1024 * 1024) {
+                            baos.write(buf, 0, n);
+                            total += n;
+                        }
+                        is.close();
+                    }
+                    out.put("ok", code >= 200 && code < 300);
+                    out.put("status", code);
+                    out.put("body", baos.toString(StandardCharsets.UTF_8.name()));
+                } catch (Exception e) {
+                    try {
+                        out.put("ok", false);
+                        out.put("status", 0);
+                        out.put("error", e.getMessage() != null ? e.getMessage() : "Network error");
+                    } catch (Exception ignored) {
+                    }
+                } finally {
+                    if (conn != null) conn.disconnect();
                 }
+                emitJsEvent(out);
+            });
+        }
+
+        @JavascriptInterface
+        public void downloadUrlDirect(String jobId, String urlStr, String headersJson, String fileName, String mimeType) {
+            AtomicBoolean cancelled = new AtomicBoolean(false);
+            activeDownloadCancels.put(jobId, cancelled);
+            bgExecutor.execute(() -> {
+                HttpURLConnection conn = null;
+                PendingSave target = null;
+                try {
+                    URL url = new URL(urlStr);
+                    conn = (HttpURLConnection) url.openConnection();
+                    conn.setRequestMethod("GET");
+                    conn.setConnectTimeout(15_000);
+                    conn.setReadTimeout(30_000);
+                    conn.setInstanceFollowRedirects(true);
+
+                    if (headersJson != null && !headersJson.isEmpty()) {
+                        JSONObject hdrs = new JSONObject(headersJson);
+                        Iterator<String> keys = hdrs.keys();
+                        while (keys.hasNext()) {
+                            String k = keys.next();
+                            conn.setRequestProperty(k, hdrs.optString(k, ""));
+                        }
+                    }
+
+                    int status = conn.getResponseCode();
+                    if (status < 200 || status >= 300) {
+                        throw new Exception("CDN returned HTTP " + status);
+                    }
+
+                    long total = conn.getContentLengthLong();
+                    target = createDownloadTarget(fileName, mimeType);
+                    if (target == null) {
+                        throw new Exception("Could not create file in Downloads/Eva");
+                    }
+
+                    InputStream is = conn.getInputStream();
+                    byte[] buf = new byte[64 * 1024];
+                    long received = 0;
+                    long startNs = System.nanoTime();
+                    long lastEmitMs = 0;
+                    int n;
+                    while ((n = is.read(buf)) != -1) {
+                        if (cancelled.get()) {
+                            throw new Exception("ABORTED");
+                        }
+                        target.stream.write(buf, 0, n);
+                        received += n;
+                        long nowMs = System.currentTimeMillis();
+                        if (nowMs - lastEmitMs >= 140) {
+                            lastEmitMs = nowMs;
+                            double elapsedSec = Math.max(0.15, (System.nanoTime() - startNs) / 1e9);
+                            JSONObject prog = new JSONObject();
+                            prog.put("type", "dl_progress");
+                            prog.put("jobId", jobId);
+                            prog.put("received", received);
+                            prog.put("total", total > 0 ? total : 0);
+                            prog.put("speedBps", received / elapsedSec);
+                            emitJsEvent(prog);
+                        }
+                    }
+                    is.close();
+
+                    if (cancelled.get()) {
+                        throw new Exception("ABORTED");
+                    }
+
+                    finalizeDownloadTarget(target);
+                    JSONObject done = new JSONObject();
+                    done.put("type", "dl_done");
+                    done.put("jobId", jobId);
+                    done.put("fileName", target.fileName);
+                    done.put("sizeBytes", received);
+                    emitJsEvent(done);
+                } catch (Exception e) {
+                    discardDownloadTarget(target);
+                    try {
+                        JSONObject err = new JSONObject();
+                        err.put("type", "dl_error");
+                        err.put("jobId", jobId);
+                        err.put("aborted", cancelled.get());
+                        err.put("error", e.getMessage() != null ? e.getMessage() : "Download failed");
+                        emitJsEvent(err);
+                    } catch (Exception ignored) {
+                    }
+                } finally {
+                    activeDownloadCancels.remove(jobId);
+                    if (conn != null) conn.disconnect();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void cancelNativeDownload(String jobId) {
+            AtomicBoolean flag = activeDownloadCancels.get(jobId);
+            if (flag != null) flag.set(true);
+        }
+
+        @JavascriptInterface
+        public String beginSave(String rawFileName, String rawMimeType) {
+            String token = UUID.randomUUID().toString();
+            try {
+                PendingSave target = createDownloadTarget(rawFileName, rawMimeType);
+                if (target == null) return "";
+                activeSaves.put(token, target);
+                return token;
             } catch (Exception e) {
                 return "";
             }
@@ -202,23 +434,7 @@ public class MainActivity extends BridgeActivity {
             PendingSave pending = activeSaves.remove(token);
             if (pending == null) return "";
             try {
-                pending.stream.flush();
-                pending.stream.close();
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && pending.mediaUri != null) {
-                    ContentValues done = new ContentValues();
-                    done.put(MediaStore.Downloads.IS_PENDING, 0);
-                    getContentResolver().update(pending.mediaUri, done, null, null);
-                } else if (pending.legacyFile != null) {
-                    MediaScannerConnection.scanFile(
-                            MainActivity.this,
-                            new String[]{pending.legacyFile.getAbsolutePath()},
-                            new String[]{pending.mimeType},
-                            null
-                    );
-                }
-                runOnUiThread(() ->
-                        Toast.makeText(MainActivity.this, "Saved to Downloads/Eva/" + pending.fileName, Toast.LENGTH_SHORT).show()
-                );
+                finalizeDownloadTarget(pending);
                 return pending.fileName;
             } catch (Exception e) {
                 return "";
@@ -228,19 +444,7 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public void abortSave(String token) {
             PendingSave pending = activeSaves.remove(token);
-            if (pending == null) return;
-            try {
-                pending.stream.close();
-            } catch (Exception ignored) {
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && pending.mediaUri != null) {
-                try {
-                    getContentResolver().delete(pending.mediaUri, null, null);
-                } catch (Exception ignored) {
-                }
-            } else if (pending.legacyFile != null && pending.legacyFile.exists()) {
-                pending.legacyFile.delete();
-            }
+            discardDownloadTarget(pending);
         }
     }
 }
