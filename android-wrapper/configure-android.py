@@ -1,5 +1,5 @@
 import sys
-import subprocess
+import re
 from pathlib import Path
 
 
@@ -27,15 +27,23 @@ def main() -> None:
     src_java = (root / "android-wrapper" / "MainActivity.java").read_text(encoding="utf-8")
     java_dest.parent.mkdir(parents=True, exist_ok=True)
     java_dest.write_text(src_java.replace("__EVA_APP_URL__", app_url), encoding="utf-8")
+    print(f"Wrote {java_dest}")
 
     # 2. Patch AndroidManifest.xml with singleTask, Share Target (ACTION_SEND), ACTION_VIEW, and storage permissions
     manifest = manifest_path.read_text(encoding="utf-8")
     if 'android:launchMode=' not in manifest:
-        manifest = manifest.replace(
-            'android:name=".MainActivity"',
-            'android:name=".MainActivity"\n            android:launchMode="singleTask"',
-            1,
-        )
+        if 'android:name=".MainActivity"' in manifest:
+            manifest = manifest.replace(
+                'android:name=".MainActivity"',
+                'android:name=".MainActivity"\n            android:launchMode="singleTask"',
+                1,
+            )
+        elif 'android:name="com.eva.download.MainActivity"' in manifest:
+            manifest = manifest.replace(
+                'android:name="com.eva.download.MainActivity"',
+                'android:name="com.eva.download.MainActivity"\n            android:launchMode="singleTask"',
+                1,
+            )
 
     share_filters = """
             <intent-filter>
@@ -65,54 +73,55 @@ def main() -> None:
         )
 
     manifest_path.write_text(manifest, encoding="utf-8")
+    print(f"Patched {manifest_path}")
 
-    # 3. Generate Android launcher icons from public/icons/icon-512.png
+    # 3. Generate Android launcher icons from public/icons/icon-512.png using Pillow (installed via actions/setup-python or apt)
     icon_src = root / "public" / "icons" / "icon-512.png"
     if icon_src.is_file():
         try:
             from PIL import Image
-        except ImportError:
-            try:
-                subprocess.check_call(
-                    [sys.executable, "-m", "pip", "install", "--quiet", "--break-system-packages", "pillow"]
-                )
-            except subprocess.CalledProcessError:
-                subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", "pillow"])
-            from PIL import Image
 
-        img = Image.open(icon_src).convert("RGBA")
-        res_dir = android_dir / "app" / "src" / "main" / "res"
-        densities = {
-            "mipmap-mdpi": (48, 108),
-            "mipmap-hdpi": (72, 162),
-            "mipmap-xhdpi": (96, 216),
-            "mipmap-xxhdpi": (144, 324),
-            "mipmap-xxxhdpi": (192, 432),
-        }
-        for folder, (icon_px, fg_px) in densities.items():
-            d = res_dir / folder
-            d.mkdir(parents=True, exist_ok=True)
-            resized = img.resize((icon_px, icon_px), Image.Resampling.LANCZOS)
-            resized.save(d / "ic_launcher.png")
-            resized.save(d / "ic_launcher_round.png")
+            resample = getattr(Image, "Resampling", Image).LANCZOS
+            img = Image.open(icon_src).convert("RGBA")
+            res_dir = android_dir / "app" / "src" / "main" / "res"
+            densities = {
+                "mipmap-mdpi": (48, 108),
+                "mipmap-hdpi": (72, 162),
+                "mipmap-xhdpi": (96, 216),
+                "mipmap-xxhdpi": (144, 324),
+                "mipmap-xxxhdpi": (192, 432),
+            }
+            for folder, (icon_px, fg_px) in densities.items():
+                d = res_dir / folder
+                if not d.exists():
+                    continue
+                resized = img.resize((icon_px, icon_px), resample)
+                resized.save(d / "ic_launcher.png")
+                resized.save(d / "ic_launcher_round.png")
 
-            # Adaptive foreground with safe 66% center zone
-            canvas = Image.new("RGBA", (fg_px, fg_px), (0, 0, 0, 0))
-            inner_px = max(1, int(fg_px * 0.66))
-            inner = img.resize((inner_px, inner_px), Image.Resampling.LANCZOS)
-            offset = (fg_px - inner_px) // 2
-            canvas.paste(inner, (offset, offset), inner)
-            canvas.save(d / "ic_launcher_foreground.png")
+                fg_path = d / "ic_launcher_foreground.png"
+                if fg_path.exists():
+                    canvas = Image.new("RGBA", (fg_px, fg_px), (0, 0, 0, 0))
+                    inner_px = max(1, int(fg_px * 0.66))
+                    inner = img.resize((inner_px, inner_px), resample)
+                    offset = (fg_px - inner_px) // 2
+                    canvas.paste(inner, (offset, offset), inner)
+                    canvas.save(fg_path)
 
-        bg_xml = res_dir / "values" / "ic_launcher_background.xml"
-        bg_xml.parent.mkdir(parents=True, exist_ok=True)
-        bg_xml.write_text(
-            '<?xml version="1.0" encoding="utf-8"?>\n'
-            "<resources>\n"
-            '    <color name="ic_launcher_background">#F4F1EA</color>\n'
-            "</resources>\n",
-            encoding="utf-8",
-        )
+            # Update existing ic_launcher_background color if present without creating duplicates
+            for xml_file in (res_dir / "values").glob("*.xml"):
+                text = xml_file.read_text(encoding="utf-8")
+                if "ic_launcher_background" in text:
+                    updated = re.sub(
+                        r'(<color\s+name="ic_launcher_background"[^>]*>)[^<]+(</color>)',
+                        r"\1#F4F1EA\2",
+                        text,
+                    )
+                    if updated != text:
+                        xml_file.write_text(updated, encoding="utf-8")
+            print("Generated Android launcher icons from icon-512.png")
+        except Exception as exc:
+            print(f"Warning: skipped custom icon generation ({exc})")
 
 
 if __name__ == "__main__":
