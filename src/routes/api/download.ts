@@ -117,32 +117,121 @@ export const Route = createFileRoute("/api/download")({
           const isGoogleVideo = directUrl.includes("googlevideo.com");
           try {
             const reqRange = request.headers.get("range");
-            const streamHeaders: Record<string, string> = isGoogleVideo
-              ? getGoogleVideoHeaders(directUrl, reqRange)
-              : {
-                  "User-Agent":
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                  Accept: "*/*",
-                  Referer: url,
-                  ...(reqRange ? { Range: reqRange } : {}),
-                };
+            const CHUNK_SIZE = 2 * 1024 * 1024;
+            const buildHeaders = (rangeValue?: string | null): Record<string, string> =>
+              isGoogleVideo
+                ? getGoogleVideoHeaders(directUrl, rangeValue)
+                : {
+                    "User-Agent":
+                      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                    Accept: "*/*",
+                    Referer: url,
+                    ...(rangeValue ? { Range: rangeValue } : {}),
+                  };
 
-            const upstream = await fetch(directUrl, { headers: streamHeaders });
+            const initialRange =
+              isGoogleVideo && !reqRange ? `bytes=0-${CHUNK_SIZE - 1}` : reqRange;
+            const upstream = await fetch(directUrl, {
+              headers: buildHeaders(initialRange),
+              signal: request.signal,
+            });
             if (upstream.ok && upstream.body) {
-              const headers = new Headers();
               const ct = upstream.headers.get("content-type");
               const cl = upstream.headers.get("content-length");
               const cr = upstream.headers.get("content-range");
-              if (ct) headers.set("content-type", ct);
-              if (cl) headers.set("content-length", cl);
-              if (cr) headers.set("content-range", cr);
-              let ext = isAudio ? (ct?.includes("audio/mp4") ? "m4a" : "mp3") : "mp4";
+
+              let ext = isAudio
+                ? ct?.includes("audio/mp4")
+                  ? "m4a"
+                  : ct?.includes("audio/webm")
+                    ? "webm"
+                    : "mp3"
+                : "mp4";
               if (ct?.includes("image/png")) ext = "png";
               else if (ct?.includes("image/webp")) ext = "webp";
               else if (ct?.includes("image/jpeg")) ext = "jpg";
+
+              const crMatch = cr ? /^bytes\s+(\d+)-(\d+)\/(\d+)$/i.exec(cr.trim()) : null;
+              const rangeEnd = crMatch ? Number(crMatch[2]) : -1;
+              const rangeTotal = crMatch ? Number(crMatch[3]) : -1;
+
+              // For un-ranged GoogleVideo requests: stream in 2 MB Range chunks to bypass single-connection throttling
+              if (isGoogleVideo && !reqRange && upstream.status === 206 && rangeTotal > 0) {
+                const headers = new Headers();
+                if (ct) headers.set("content-type", ct);
+                headers.set("content-length", String(rangeTotal));
+                headers.set("content-disposition", `attachment; filename="download.${ext}"`);
+                headers.set("cache-control", "no-store");
+
+                let offset = 0;
+                let currentReader: ReadableStreamDefaultReader<Uint8Array> | null =
+                  upstream.body.getReader();
+
+                const bodyStream = new ReadableStream<Uint8Array>({
+                  async pull(controller) {
+                    try {
+                      while (true) {
+                        if (request.signal.aborted) {
+                          await currentReader?.cancel().catch(() => {});
+                          controller.close();
+                          return;
+                        }
+                        if (!currentReader) {
+                          if (offset >= rangeTotal) {
+                            controller.close();
+                            return;
+                          }
+                          const end = Math.min(rangeTotal - 1, offset + CHUNK_SIZE - 1);
+                          const chunkRes = await fetch(directUrl, {
+                            headers: buildHeaders(`bytes=${offset}-${end}`),
+                            signal: request.signal,
+                          });
+                          if ((!chunkRes.ok && chunkRes.status !== 206) || !chunkRes.body) {
+                            controller.error(
+                              new Error(`GoogleVideo chunk failed with HTTP ${chunkRes.status}`),
+                            );
+                            return;
+                          }
+                          currentReader = chunkRes.body.getReader();
+                        }
+
+                        const { done, value } = await currentReader.read();
+                        if (done) {
+                          currentReader = null;
+                          if (offset >= rangeTotal) {
+                            controller.close();
+                            return;
+                          }
+                          continue;
+                        }
+                        if (value && value.byteLength > 0) {
+                          offset += value.byteLength;
+                          controller.enqueue(value);
+                          return;
+                        }
+                      }
+                    } catch (err) {
+                      controller.error(err);
+                    }
+                  },
+                  async cancel() {
+                    await currentReader?.cancel().catch(() => {});
+                  },
+                });
+
+                return new Response(bodyStream, { status: 200, headers });
+              }
+
+              const headers = new Headers();
+              if (ct) headers.set("content-type", ct);
+              if (cl) headers.set("content-length", cl);
+              if (cr && reqRange) headers.set("content-range", cr);
               headers.set("content-disposition", `attachment; filename="download.${ext}"`);
               headers.set("cache-control", "no-store");
-              return new Response(upstream.body, { status: upstream.status, headers });
+              return new Response(upstream.body, {
+                status: !reqRange && upstream.status === 206 && rangeEnd + 1 === rangeTotal ? 200 : upstream.status,
+                headers,
+              });
             }
           } catch (e) {
             console.warn("Direct CDN streaming failed, falling through:", e);

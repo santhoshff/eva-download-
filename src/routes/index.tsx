@@ -34,6 +34,7 @@ import {
 import { PLATFORM_LABEL, extractUrl, formatDuration } from "@/lib/media";
 import { recognisedLink, cleanShareUrl } from "@/lib/maglev/videoHosts";
 import { extractLinks } from "@/lib/maglev/linkBatch";
+import { hasNativeHttp } from "@/lib/androidNative";
 import { useClipboardLink } from "@/hooks/use-clipboard-link";
 
 const searchSchema = z.object({
@@ -115,7 +116,12 @@ function Home() {
   const [libQuery, setLibQuery] = useState("");
   const [libFilter, setLibFilter] = useState<"all" | "video" | "audio" | "photo">("all");
   const [backupMsg, setBackupMsg] = useState<string | null>(null);
+  const [isNativeApk, setIsNativeApk] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setIsNativeApk(hasNativeHttp());
+  }, []);
 
   const library = useSyncExternalStore(subscribeLibrary, snapshotLibrary, () => EMPTY);
   const prefs = useSyncExternalStore(subscribePrefs, snapshotPrefs, () => SERVER_PREFS);
@@ -505,9 +511,11 @@ function Home() {
 
       <footer className="mt-10 border-t border-line/10 pt-4">
         <p className="font-mono text-[10px] leading-relaxed text-ink/45">
-          {status.data?.connected
-            ? "Dedicated yt-dlp extractor connected."
-            : "Maglev multi-engine cloud extractor active."}{" "}
+          {isNativeApk
+            ? "Android on-device engine active · saving to Downloads/Eva."
+            : status.data?.connected
+              ? "Dedicated yt-dlp extractor connected."
+              : "Maglev multi-engine cloud extractor active."}{" "}
           <Link to="/about" className="underline underline-offset-2 hover:text-ink">
             How it works
           </Link>

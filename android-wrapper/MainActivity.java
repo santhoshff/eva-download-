@@ -65,20 +65,44 @@ public class MainActivity extends BridgeActivity {
     private final Map<String, PendingSave> activeSaves = new ConcurrentHashMap<>();
     private final Map<String, AtomicBoolean> activeDownloadCancels = new ConcurrentHashMap<>();
     private final ExecutorService bgExecutor = Executors.newFixedThreadPool(4);
+    private boolean bridgeReady = false;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         ensureLegacyStoragePermission();
+    }
+
+    /**
+     * Override Capacitor's load() so AndroidEvaBridge is attached BEFORE the initial page runs JS.
+     */
+    @Override
+    protected void load() {
+        super.load();
         setupWebViewBridge();
-        handleIncomingIntent(getIntent());
+        WebView webView = getBridge() != null ? getBridge().getWebView() : null;
+        if (webView != null) {
+            String shareTarget = resolveShareTargetUrl(getIntent());
+            String base = APP_BASE_URL.endsWith("/")
+                    ? APP_BASE_URL.substring(0, APP_BASE_URL.length() - 1)
+                    : APP_BASE_URL;
+            String initialUrl = (shareTarget != null) ? shareTarget : base;
+            webView.stopLoading();
+            webView.loadUrl(initialUrl);
+        }
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        handleIncomingIntent(intent);
+        if (!bridgeReady) return;
+        String target = resolveShareTargetUrl(intent);
+        if (target == null || getBridge() == null) return;
+        WebView webView = getBridge().getWebView();
+        if (webView != null) {
+            webView.post(() -> webView.loadUrl(target));
+        }
     }
 
     @Override
@@ -106,6 +130,8 @@ public class MainActivity extends BridgeActivity {
         if (webView == null) return;
 
         webView.addJavascriptInterface(new EvaDownloadBridge(), "AndroidEvaBridge");
+        bridgeReady = true;
+
         webView.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) -> {
             if (url == null || url.startsWith("blob:") || url.startsWith("data:")) {
                 return;
@@ -142,8 +168,8 @@ public class MainActivity extends BridgeActivity {
         );
     }
 
-    private void handleIncomingIntent(Intent intent) {
-        if (intent == null) return;
+    private String resolveShareTargetUrl(Intent intent) {
+        if (intent == null) return null;
         String action = intent.getAction();
         String shared = null;
 
@@ -158,17 +184,112 @@ public class MainActivity extends BridgeActivity {
             }
         }
 
-        if (shared == null || shared.trim().isEmpty() || getBridge() == null) return;
-        WebView webView = getBridge().getWebView();
-        if (webView == null) return;
-
+        if (shared == null || shared.trim().isEmpty()) return null;
         try {
             String encoded = URLEncoder.encode(shared.trim(), StandardCharsets.UTF_8.name());
-            String base = APP_BASE_URL.endsWith("/") ? APP_BASE_URL.substring(0, APP_BASE_URL.length() - 1) : APP_BASE_URL;
-            String target = base + "/?text=" + encoded;
-            webView.post(() -> webView.loadUrl(target));
+            String base = APP_BASE_URL.endsWith("/")
+                    ? APP_BASE_URL.substring(0, APP_BASE_URL.length() - 1)
+                    : APP_BASE_URL;
+            return base + "/?text=" + encoded;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static HttpURLConnection openWithRedirects(
+            String urlStr,
+            String method,
+            String headersJson,
+            String body,
+            int connectTimeout,
+            int readTimeout
+    ) throws Exception {
+        String currentUrl = urlStr;
+        String currentMethod = (method != null && !method.isEmpty()) ? method : "GET";
+        String currentBody = body;
+
+        for (int hop = 0; hop < 6; hop++) {
+            HttpURLConnection conn = (HttpURLConnection) new URL(currentUrl).openConnection();
+            conn.setRequestMethod(currentMethod);
+            conn.setConnectTimeout(connectTimeout);
+            conn.setReadTimeout(readTimeout);
+            conn.setInstanceFollowRedirects(false);
+
+            if (headersJson != null && !headersJson.isEmpty()) {
+                JSONObject hdrs = new JSONObject(headersJson);
+                Iterator<String> keys = hdrs.keys();
+                while (keys.hasNext()) {
+                    String k = keys.next();
+                    conn.setRequestProperty(k, hdrs.optString(k, ""));
+                }
+            }
+
+            if ("POST".equalsIgnoreCase(currentMethod) && currentBody != null) {
+                conn.setDoOutput(true);
+                byte[] raw = currentBody.getBytes(StandardCharsets.UTF_8);
+                conn.setFixedLengthStreamingMode(raw.length);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(raw);
+                }
+            }
+
+            int code = conn.getResponseCode();
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                String loc = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (loc == null || loc.isEmpty()) {
+                    throw new Exception("Redirect without Location header");
+                }
+                currentUrl = new URL(new URL(currentUrl), loc).toString();
+                if (code == 301 || code == 302 || code == 303) {
+                    currentMethod = "GET";
+                    currentBody = null;
+                }
+                continue;
+            }
+            return conn;
+        }
+        throw new Exception("Too many redirects");
+    }
+
+    private static String withRangeHeader(String headersJson, long start, long end) {
+        try {
+            JSONObject obj = (headersJson != null && !headersJson.isEmpty())
+                    ? new JSONObject(headersJson)
+                    : new JSONObject();
+            obj.put("Range", "bytes=" + start + "-" + end);
+            return obj.toString();
+        } catch (Exception e) {
+            return headersJson;
+        }
+    }
+
+    private static long parseTotalFromContentRange(HttpURLConnection conn) {
+        try {
+            String cr = conn.getHeaderField("Content-Range");
+            if (cr != null) {
+                int slash = cr.lastIndexOf('/');
+                if (slash > 0 && slash < cr.length() - 1) {
+                    String totalStr = cr.substring(slash + 1).trim();
+                    if (!"*".equals(totalStr)) {
+                        return Long.parseLong(totalStr);
+                    }
+                }
+            }
         } catch (Exception ignored) {
         }
+        return -1L;
+    }
+
+    private static long parseContentLength(HttpURLConnection conn) {
+        try {
+            String cl = conn.getHeaderField("Content-Length");
+            if (cl != null && !cl.trim().isEmpty()) {
+                return Long.parseLong(cl.trim());
+            }
+        } catch (Exception ignored) {
+        }
+        return -1L;
     }
 
     private PendingSave createDownloadTarget(String rawFileName, String rawMimeType) throws Exception {
@@ -244,6 +365,11 @@ public class MainActivity extends BridgeActivity {
 
     public class EvaDownloadBridge {
         @JavascriptInterface
+        public boolean isEvaNative() {
+            return true;
+        }
+
+        @JavascriptInterface
         public void httpRequestAsync(String reqId, String urlStr, String method, String headersJson, String body) {
             bgExecutor.execute(() -> {
                 HttpURLConnection conn = null;
@@ -251,30 +377,7 @@ public class MainActivity extends BridgeActivity {
                 try {
                     out.put("type", "http");
                     out.put("reqId", reqId);
-                    URL url = new URL(urlStr);
-                    conn = (HttpURLConnection) url.openConnection();
-                    conn.setRequestMethod(method != null && !method.isEmpty() ? method : "GET");
-                    conn.setConnectTimeout(12_000);
-                    conn.setReadTimeout(15_000);
-                    conn.setInstanceFollowRedirects(true);
-
-                    if (headersJson != null && !headersJson.isEmpty()) {
-                        JSONObject hdrs = new JSONObject(headersJson);
-                        Iterator<String> keys = hdrs.keys();
-                        while (keys.hasNext()) {
-                            String k = keys.next();
-                            conn.setRequestProperty(k, hdrs.optString(k, ""));
-                        }
-                    }
-
-                    if ("POST".equalsIgnoreCase(method) && body != null) {
-                        conn.setDoOutput(true);
-                        byte[] raw = body.getBytes(StandardCharsets.UTF_8);
-                        conn.setFixedLengthStreamingMode(raw.length);
-                        try (OutputStream os = conn.getOutputStream()) {
-                            os.write(raw);
-                        }
-                    }
+                    conn = openWithRedirects(urlStr, method, headersJson, body, 12_000, 15_000);
 
                     int code = conn.getResponseCode();
                     InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
@@ -314,59 +417,103 @@ public class MainActivity extends BridgeActivity {
                 HttpURLConnection conn = null;
                 PendingSave target = null;
                 try {
-                    URL url = new URL(urlStr);
-                    conn = (HttpURLConnection) url.openConnection();
-                    conn.setRequestMethod("GET");
-                    conn.setConnectTimeout(15_000);
-                    conn.setReadTimeout(30_000);
-                    conn.setInstanceFollowRedirects(true);
+                    boolean isGoogleVideo = urlStr != null && urlStr.contains("googlevideo.com");
+                    long chunkBytes = 2L * 1024L * 1024L;
+                    String firstHeaders = isGoogleVideo
+                            ? withRangeHeader(headersJson, 0L, chunkBytes - 1L)
+                            : headersJson;
 
-                    if (headersJson != null && !headersJson.isEmpty()) {
-                        JSONObject hdrs = new JSONObject(headersJson);
-                        Iterator<String> keys = hdrs.keys();
-                        while (keys.hasNext()) {
-                            String k = keys.next();
-                            conn.setRequestProperty(k, hdrs.optString(k, ""));
-                        }
-                    }
+                    conn = openWithRedirects(urlStr, "GET", firstHeaders, null, 15_000, 30_000);
 
                     int status = conn.getResponseCode();
                     if (status < 200 || status >= 300) {
                         throw new Exception("CDN returned HTTP " + status);
                     }
 
-                    long total = conn.getContentLengthLong();
+                    long crTotal = parseTotalFromContentRange(conn);
+                    long total = crTotal > 0 ? crTotal : parseContentLength(conn);
                     target = createDownloadTarget(fileName, mimeType);
                     if (target == null) {
                         throw new Exception("Could not create file in Downloads/Eva");
                     }
 
-                    InputStream is = conn.getInputStream();
                     byte[] buf = new byte[64 * 1024];
                     long received = 0;
                     long startNs = System.nanoTime();
                     long lastEmitMs = 0;
-                    int n;
-                    while ((n = is.read(buf)) != -1) {
-                        if (cancelled.get()) {
-                            throw new Exception("ABORTED");
+
+                    if (isGoogleVideo && status == 206 && crTotal > 0) {
+                        // Stream 2 MB Range chunks so adaptive YouTube CDN streams never throttle or stall
+                        while (true) {
+                            InputStream is = conn.getInputStream();
+                            int n;
+                            while ((n = is.read(buf)) != -1) {
+                                if (cancelled.get()) {
+                                    throw new Exception("ABORTED");
+                                }
+                                target.stream.write(buf, 0, n);
+                                received += n;
+                                long nowMs = System.currentTimeMillis();
+                                if (nowMs - lastEmitMs >= 140) {
+                                    lastEmitMs = nowMs;
+                                    double elapsedSec = Math.max(0.15, (System.nanoTime() - startNs) / 1e9);
+                                    JSONObject prog = new JSONObject();
+                                    prog.put("type", "dl_progress");
+                                    prog.put("jobId", jobId);
+                                    prog.put("received", received);
+                                    prog.put("total", total > 0 ? total : 0);
+                                    prog.put("speedBps", received / elapsedSec);
+                                    emitJsEvent(prog);
+                                }
+                            }
+                            is.close();
+                            conn.disconnect();
+                            conn = null;
+
+                            if (received >= crTotal) {
+                                break;
+                            }
+                            if (cancelled.get()) {
+                                throw new Exception("ABORTED");
+                            }
+                            long nextEnd = Math.min(crTotal - 1L, received + chunkBytes - 1L);
+                            conn = openWithRedirects(
+                                    urlStr,
+                                    "GET",
+                                    withRangeHeader(headersJson, received, nextEnd),
+                                    null,
+                                    15_000,
+                                    30_000
+                            );
+                            int chunkCode = conn.getResponseCode();
+                            if (chunkCode < 200 || chunkCode >= 300) {
+                                throw new Exception("CDN chunk returned HTTP " + chunkCode);
+                            }
                         }
-                        target.stream.write(buf, 0, n);
-                        received += n;
-                        long nowMs = System.currentTimeMillis();
-                        if (nowMs - lastEmitMs >= 140) {
-                            lastEmitMs = nowMs;
-                            double elapsedSec = Math.max(0.15, (System.nanoTime() - startNs) / 1e9);
-                            JSONObject prog = new JSONObject();
-                            prog.put("type", "dl_progress");
-                            prog.put("jobId", jobId);
-                            prog.put("received", received);
-                            prog.put("total", total > 0 ? total : 0);
-                            prog.put("speedBps", received / elapsedSec);
-                            emitJsEvent(prog);
+                    } else {
+                        InputStream is = conn.getInputStream();
+                        int n;
+                        while ((n = is.read(buf)) != -1) {
+                            if (cancelled.get()) {
+                                throw new Exception("ABORTED");
+                            }
+                            target.stream.write(buf, 0, n);
+                            received += n;
+                            long nowMs = System.currentTimeMillis();
+                            if (nowMs - lastEmitMs >= 140) {
+                                lastEmitMs = nowMs;
+                                double elapsedSec = Math.max(0.15, (System.nanoTime() - startNs) / 1e9);
+                                JSONObject prog = new JSONObject();
+                                prog.put("type", "dl_progress");
+                                prog.put("jobId", jobId);
+                                prog.put("received", received);
+                                prog.put("total", total > 0 ? total : 0);
+                                prog.put("speedBps", received / elapsedSec);
+                                emitJsEvent(prog);
+                            }
                         }
+                        is.close();
                     }
-                    is.close();
 
                     if (cancelled.get()) {
                         throw new Exception("ABORTED");

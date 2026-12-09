@@ -158,6 +158,7 @@ export function DownloadSheet({ url, onClose }: Props) {
     const fileName = safeFileName(media.title, fmt.ext);
 
     // 1. Inside Android APK: stream direct CDN URL directly to Downloads/Eva (no Vercel timeout/size limit)
+    let nativeReason = "";
     if (fmt.directUrl && !fmt.streamKind && hasNativeDirectDownloader()) {
       const mimeType =
         fmt.kind === "audio"
@@ -192,6 +193,7 @@ export function DownloadSheet({ url, onClose }: Props) {
         return { fileName: res.fileName, sizeBytes: res.sizeBytes };
       } catch (nativeErr) {
         if ((nativeErr as Error).name === "AbortError") throw nativeErr;
+        nativeReason = nativeErr instanceof Error ? nativeErr.message : String(nativeErr);
         // Fall through to server proxy if direct CDN rejected or needed server fallback
       }
     }
@@ -205,7 +207,8 @@ export function DownloadSheet({ url, onClose }: Props) {
     );
     if (!res.ok || !res.body) {
       const body = await res.json().catch(() => ({ error: `Download failed (${res.status})` }));
-      throw new Error(body.error ?? `Download failed (${res.status})`);
+      const baseError = body.error ?? `Download failed (${res.status})`;
+      throw new Error(nativeReason ? `${baseError} (On-device: ${nativeReason})` : baseError);
     }
     const total = Number(res.headers.get("content-length")) || fmt.sizeBytes;
     const reader = res.body.getReader();

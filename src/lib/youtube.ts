@@ -535,21 +535,63 @@ async function extractViaLocalYtDlp(url: string, videoId: string): Promise<YouTu
   });
 }
 
+let cachedVisitorData: { value: string; expiresAt: number } | null = null;
+
+async function resolveVisitorData(): Promise<string | undefined> {
+  if (cachedVisitorData && cachedVisitorData.expiresAt > Date.now()) {
+    return cachedVisitorData.value;
+  }
+  const pot = await resolvePoToken().catch(() => null);
+  if (pot?.visitorData) {
+    cachedVisitorData = { value: pot.visitorData, expiresAt: Date.now() + 30 * 60 * 1000 };
+    return pot.visitorData;
+  }
+  try {
+    const res = await fetch("https://www.youtube.com/sw.js_data", {
+      headers: {
+        "User-Agent": ANDROID_YT_UA,
+        Accept: "*/*",
+      },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return undefined;
+    const text = await res.text();
+    const match = /"(Cg[a-zA-Z0-9_%-]+)"/.exec(text);
+    if (match?.[1]) {
+      const value = decodeURIComponent(match[1]);
+      cachedVisitorData = { value, expiresAt: Date.now() + 30 * 60 * 1000 };
+      return value;
+    }
+  } catch {
+    // fallback without visitorData
+  }
+  return undefined;
+}
+
 async function extractViaDirectInnertube(videoId: string): Promise<YouTubeMedia | null> {
+  const visitorData = await resolveVisitorData();
+
   const fetchPlayer = async (
-    context: Record<string, unknown>,
+    body: Record<string, unknown>,
     ua: string,
+    clientNameId: string,
+    clientVersion: string,
   ): Promise<any | null> => {
     try {
-      const res = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        "User-Agent": ua,
+        Origin: "https://www.youtube.com",
+        "X-Goog-Api-Format-Version": "2",
+        "X-YouTube-Client-Name": clientNameId,
+        "X-YouTube-Client-Version": clientVersion,
+      };
+      if (visitorData) headers["X-Goog-Visitor-Id"] = visitorData;
+
+      const res = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false&alt=json", {
         method: "POST",
-        headers: { "Content-Type": "application/json", "User-Agent": ua },
-        body: JSON.stringify({
-          context,
-          videoId,
-          contentCheckOk: true,
-          racyCheckOk: true,
-        }),
+        headers,
+        body: JSON.stringify(body),
         signal: AbortSignal.timeout(8000),
       });
       if (!res.ok) return null;
@@ -559,49 +601,75 @@ async function extractViaDirectInnertube(videoId: string): Promise<YouTubeMedia 
     }
   };
 
-  const [vrJson, iosJson] = await Promise.all([
+  // Query ANDROID (21.03.36) and ANDROID_VR (1.60.19) in parallel — neither requires a PoToken for full GETs.
+  // Deliberately exclude IOS (20.03.02) without a PoToken because its adaptive URLs 403 mid-download.
+  const [androidJson, vrJson] = await Promise.all([
     fetchPlayer(
       {
-        client: {
-          clientName: "ANDROID_VR",
-          clientVersion: "1.60.19",
-          deviceMake: "Oculus",
-          deviceModel: "Quest 3",
-          androidSdkVersion: 32,
-          osName: "Android",
-          osVersion: "12L",
-          hl: "en",
-          gl: "US",
+        videoId,
+        racyCheckOk: true,
+        contentCheckOk: true,
+        playbackContext: {
+          contentPlaybackContext: {
+            vis: 0,
+            splay: false,
+            lactMilliseconds: "-1",
+            signatureTimestamp: 20793,
+          },
+        },
+        context: {
+          client: {
+            hl: "en",
+            gl: "US",
+            ...(visitorData ? { visitorData } : {}),
+            clientName: "ANDROID",
+            clientVersion: "21.03.36",
+            osName: "Android",
+            osVersion: "16",
+            androidSdkVersion: 35,
+            deviceMake: "Samsung",
+            deviceModel: "SM-S908E",
+          },
+          user: { enableSafetyMode: false, lockedSafetyMode: false },
+        },
+      },
+      ANDROID_YT_UA,
+      "3",
+      "21.03.36",
+    ),
+    fetchPlayer(
+      {
+        videoId,
+        racyCheckOk: true,
+        contentCheckOk: true,
+        context: {
+          client: {
+            hl: "en",
+            gl: "US",
+            ...(visitorData ? { visitorData } : {}),
+            clientName: "ANDROID_VR",
+            clientVersion: "1.60.19",
+            deviceMake: "Oculus",
+            deviceModel: "Quest 3",
+            androidSdkVersion: 32,
+            osName: "Android",
+            osVersion: "12L",
+          },
+          user: { enableSafetyMode: false, lockedSafetyMode: false },
         },
       },
       ANDROID_VR_UA,
-    ),
-    fetchPlayer(
-      {
-        client: {
-          clientName: "IOS",
-          clientVersion: "20.03.02",
-          deviceMake: "Apple",
-          deviceModel: "iPhone16,2",
-          osName: "iPhone",
-          osVersion: "18.2.0.22C152",
-          hl: "en",
-          gl: "US",
-        },
-      },
-      IOS_YT_UA,
+      "28",
+      "1.60.19",
     ),
   ]);
 
-  const active =
-    vrJson?.playabilityStatus?.status === "OK"
-      ? vrJson
-      : iosJson?.playabilityStatus?.status === "OK"
-        ? iosJson
-        : null;
+  const androidOk = androidJson?.playabilityStatus?.status === "OK" ? androidJson : null;
+  const vrOk = vrJson?.playabilityStatus?.status === "OK" ? vrJson : null;
+  const active = androidOk || vrOk;
   if (!active) return null;
 
-  const details = active.videoDetails || vrJson?.videoDetails || iosJson?.videoDetails || {};
+  const details = active.videoDetails || androidJson?.videoDetails || vrJson?.videoDetails || {};
   const title = typeof details.title === "string" && details.title.trim() ? details.title : "YouTube Video";
   const author = typeof details.author === "string" && details.author.trim() ? details.author : "YouTube Creator";
   const durationSec = Math.round(Number(details.lengthSeconds) || 0);
@@ -613,10 +681,11 @@ async function extractViaDirectInnertube(videoId: string): Promise<YouTubeMedia 
   const formats: YouTubeFormat[] = [];
   const seenLabels = new Set<string>();
 
-  // 1. Progressive MP4 (Video + Audio combined) from ANDROID_VR
-  const progList: any[] = Array.isArray(vrJson?.streamingData?.formats)
-    ? vrJson.streamingData.formats
-    : [];
+  // 1. Progressive MP4 (Video + Audio combined) from ANDROID and ANDROID_VR
+  const progList: any[] = [
+    ...(Array.isArray(androidOk?.streamingData?.formats) ? androidOk.streamingData.formats : []),
+    ...(Array.isArray(vrOk?.streamingData?.formats) ? vrOk.streamingData.formats : []),
+  ];
   for (const f of progList) {
     if (typeof f?.url !== "string") continue;
     const h = Number(f.height || 360);
@@ -634,10 +703,10 @@ async function extractViaDirectInnertube(videoId: string): Promise<YouTubeMedia 
     });
   }
 
-  // 2. Audio-only streams (M4A / WebM Opus) from ANDROID_VR or IOS
+  // 2. Audio-only streams (M4A / WebM Opus) from ANDROID or ANDROID_VR
   const allAdaptive: any[] = [
-    ...(Array.isArray(vrJson?.streamingData?.adaptiveFormats) ? vrJson.streamingData.adaptiveFormats : []),
-    ...(Array.isArray(iosJson?.streamingData?.adaptiveFormats) ? iosJson.streamingData.adaptiveFormats : []),
+    ...(Array.isArray(androidOk?.streamingData?.adaptiveFormats) ? androidOk.streamingData.adaptiveFormats : []),
+    ...(Array.isArray(vrOk?.streamingData?.adaptiveFormats) ? vrOk.streamingData.adaptiveFormats : []),
   ];
 
   const audioSorted = allAdaptive
@@ -774,22 +843,32 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
     console.warn("[YouTube Extraction] Direct Innertube warning:", err);
   }
 
-  // 3. Innertube.js Multi-Client Extraction (TV_EMBEDDED + Android + iOS with deciphering)
+  // 3. Innertube.js Multi-Client Extraction (Android + TV_EMBEDDED, plus iOS only when PoToken is configured)
   try {
-    const [tvYt, androidYt, iosYt] = await Promise.all([
-      getTvInnertube().catch(() => null),
+    const pot = await resolvePoToken().catch(() => null);
+    const hasPoToken = Boolean(pot?.poToken);
+
+    const [androidYt, tvYt, iosYt] = await Promise.all([
       getAndroidInnertube().catch(() => null),
-      getIOSInnertube().catch(() => null),
+      getTvInnertube().catch(() => null),
+      hasPoToken ? getIOSInnertube().catch(() => null) : Promise.resolve(null),
     ]);
 
-    const [tvInfo, androidInfo, iosInfo] = await Promise.all([
-      tvYt ? tvYt.getBasicInfo(videoId).catch(() => null) : null,
+    const [androidInfo, tvInfo, iosInfo] = await Promise.all([
       androidYt ? androidYt.getBasicInfo(videoId).catch(() => null) : null,
+      tvYt ? tvYt.getBasicInfo(videoId).catch(() => null) : null,
       iosYt ? iosYt.getBasicInfo(videoId).catch(() => null) : null,
     ]);
 
-    const activeInfo = tvInfo || androidInfo || iosInfo;
-    const activeYt = tvInfo ? tvYt : androidInfo ? androidYt : iosYt;
+    const hasUsableStreams = (info: any) =>
+      Boolean(info?.streaming_data?.formats?.length || info?.streaming_data?.adaptive_formats?.length);
+
+    const androidUsable = hasUsableStreams(androidInfo) ? androidInfo : null;
+    const tvUsable = hasUsableStreams(tvInfo) ? tvInfo : null;
+    const iosUsable = hasUsableStreams(iosInfo) ? iosInfo : null;
+
+    const activeInfo = androidUsable || tvUsable || iosUsable;
+    const activeYt = androidUsable ? androidYt : tvUsable ? tvYt : iosYt;
 
     if (activeInfo && activeYt) {
       const basic = activeInfo.basic_info;
@@ -806,8 +885,8 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
 
       // Progressive video formats (contains BOTH video and audio)
       const progPairs: Array<{ f: any; player: any }> = [
-        ...(tvInfo?.streaming_data?.formats || []).map((f: any) => ({ f, player: tvYt?.session?.player })),
-        ...(androidInfo?.streaming_data?.formats || []).map((f: any) => ({ f, player: androidYt?.session?.player })),
+        ...(androidUsable?.streaming_data?.formats || []).map((f: any) => ({ f, player: androidYt?.session?.player })),
+        ...(tvUsable?.streaming_data?.formats || []).map((f: any) => ({ f, player: tvYt?.session?.player })),
       ];
 
       for (const { f, player } of progPairs) {
@@ -833,12 +912,15 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
 
       // Adaptive HD video-only formats (marked honestly)
       const adaptiveVideo: Array<{ f: any; player: any }> = [
-        ...(iosInfo?.streaming_data?.adaptive_formats || [])
+        ...(androidUsable?.streaming_data?.adaptive_formats || [])
           .filter((a: any) => a?.has_video && !a?.has_audio)
-          .map((f: any) => ({ f, player: iosYt?.session?.player })),
-        ...(tvInfo?.streaming_data?.adaptive_formats || [])
+          .map((f: any) => ({ f, player: androidYt?.session?.player })),
+        ...(tvUsable?.streaming_data?.adaptive_formats || [])
           .filter((a: any) => a?.has_video && !a?.has_audio)
           .map((f: any) => ({ f, player: tvYt?.session?.player })),
+        ...(iosUsable?.streaming_data?.adaptive_formats || [])
+          .filter((a: any) => a?.has_video && !a?.has_audio)
+          .map((f: any) => ({ f, player: iosYt?.session?.player })),
       ];
 
       for (const { f, player } of adaptiveVideo) {
@@ -863,15 +945,15 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
 
       // Audio formats
       const adaptiveAudio: Array<{ f: any; player: any }> = [
-        ...(iosInfo?.streaming_data?.adaptive_formats || [])
-          .filter((a: any) => a?.has_audio && !a?.has_video)
-          .map((f: any) => ({ f, player: iosYt?.session?.player })),
-        ...(androidInfo?.streaming_data?.adaptive_formats || [])
+        ...(androidUsable?.streaming_data?.adaptive_formats || [])
           .filter((a: any) => a?.has_audio && !a?.has_video)
           .map((f: any) => ({ f, player: androidYt?.session?.player })),
-        ...(tvInfo?.streaming_data?.adaptive_formats || [])
+        ...(tvUsable?.streaming_data?.adaptive_formats || [])
           .filter((a: any) => a?.has_audio && !a?.has_video)
           .map((f: any) => ({ f, player: tvYt?.session?.player })),
+        ...(iosUsable?.streaming_data?.adaptive_formats || [])
+          .filter((a: any) => a?.has_audio && !a?.has_video)
+          .map((f: any) => ({ f, player: iosYt?.session?.player })),
       ];
 
       for (const { f: af, player } of adaptiveAudio) {

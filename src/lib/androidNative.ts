@@ -1,12 +1,13 @@
 import type { MediaFormat, MediaInfo } from "./media";
 import {
   ANDROID_VR_UA,
-  IOS_YT_UA,
+  ANDROID_YT_UA,
   extractYouTubeId,
   getGoogleVideoHeaders,
 } from "./youtubeConstants";
 
 interface AndroidBridge {
+  isEvaNative?: () => boolean;
   httpRequestAsync?: (
     reqId: string,
     url: string,
@@ -129,21 +130,85 @@ export function nativeHttpRequest(
   });
 }
 
+let cachedVisitor: { value: string; expiresAt: number } | null = null;
+
+async function fetchNativeVisitorData(): Promise<string> {
+  if (cachedVisitor && cachedVisitor.expiresAt > Date.now()) {
+    return cachedVisitor.value;
+  }
+  try {
+    const res = await nativeHttpRequest("https://www.youtube.com/sw.js_data", {
+      method: "GET",
+      headers: { "User-Agent": ANDROID_YT_UA },
+    });
+    const m = /"(Cg[a-zA-Z0-9_%-]+)"/.exec(res.body);
+    if (m?.[1]) {
+      const val = decodeURIComponent(m[1]);
+      cachedVisitor = { value: val, expiresAt: Date.now() + 30 * 60_000 };
+      return val;
+    }
+  } catch {
+    // ignore
+  }
+  return "";
+}
+
 /**
  * Extracts YouTube & Shorts directly on the Android device's own IP (bypassing cloud datacenter bot-checks).
+ * Uses ANDROID 21.03.36 (which works for Shorts + full MP4 downloads) and ANDROID_VR 1.60.19.
  */
 export async function extractYouTubeOnDevice(url: string): Promise<MediaInfo | null> {
   if (!hasNativeHttp()) return null;
   const videoId = extractYouTubeId(url);
   if (!videoId) return null;
 
-  const callPlayer = async (context: Record<string, unknown>, ua: string) => {
+  const visitorData = await fetchNativeVisitorData();
+
+  const callAndroidPlayer = async () => {
     try {
-      const res = await nativeHttpRequest("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "User-Agent": ua },
-        body: JSON.stringify({ context, videoId, contentCheckOk: true, racyCheckOk: true }),
-      });
+      const res = await nativeHttpRequest(
+        "https://www.youtube.com/youtubei/v1/player?prettyPrint=false&alt=json",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "User-Agent": ANDROID_YT_UA,
+            Origin: "https://www.youtube.com",
+            "X-Goog-Api-Format-Version": "2",
+            ...(visitorData ? { "X-Goog-Visitor-Id": visitorData } : {}),
+            "X-YouTube-Client-Name": "3",
+            "X-YouTube-Client-Version": "21.03.36",
+          },
+          body: JSON.stringify({
+            videoId,
+            racyCheckOk: true,
+            contentCheckOk: true,
+            playbackContext: {
+              contentPlaybackContext: {
+                vis: 0,
+                splay: false,
+                lactMilliseconds: "-1",
+                signatureTimestamp: 20793,
+              },
+            },
+            context: {
+              client: {
+                hl: "en",
+                gl: "US",
+                ...(visitorData ? { visitorData } : {}),
+                clientName: "ANDROID",
+                clientVersion: "21.03.36",
+                osName: "Android",
+                osVersion: "16",
+                androidSdkVersion: 35,
+                deviceMake: "Samsung",
+                deviceModel: "SM-S908E",
+              },
+              user: { enableSafetyMode: false, lockedSafetyMode: false },
+            },
+          }),
+        },
+      );
       if (!res.ok) return null;
       return JSON.parse(res.body) as any;
     } catch {
@@ -151,51 +216,57 @@ export async function extractYouTubeOnDevice(url: string): Promise<MediaInfo | n
     }
   };
 
-  const [vrJson, iosJson] = await Promise.all([
-    callPlayer(
-      {
-        client: {
-          clientName: "ANDROID_VR",
-          clientVersion: "1.60.19",
-          deviceMake: "Oculus",
-          deviceModel: "Quest 3",
-          androidSdkVersion: 32,
-          osName: "Android",
-          osVersion: "12L",
-          hl: "en",
-          gl: "US",
+  const callVrPlayer = async () => {
+    try {
+      const res = await nativeHttpRequest(
+        "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "User-Agent": ANDROID_VR_UA },
+          body: JSON.stringify({
+            context: {
+              client: {
+                clientName: "ANDROID_VR",
+                clientVersion: "1.60.19",
+                deviceMake: "Oculus",
+                deviceModel: "Quest 3",
+                androidSdkVersion: 32,
+                osName: "Android",
+                osVersion: "12L",
+                hl: "en",
+                gl: "US",
+              },
+            },
+            videoId,
+            contentCheckOk: true,
+            racyCheckOk: true,
+          }),
         },
-      },
-      ANDROID_VR_UA,
-    ),
-    callPlayer(
-      {
-        client: {
-          clientName: "IOS",
-          clientVersion: "20.03.02",
-          deviceMake: "Apple",
-          deviceModel: "iPhone16,2",
-          osName: "iPhone",
-          osVersion: "18.2.0.22C152",
-          hl: "en",
-          gl: "US",
-        },
-      },
-      IOS_YT_UA,
-    ),
-  ]);
+      );
+      if (!res.ok) return null;
+      return JSON.parse(res.body) as any;
+    } catch {
+      return null;
+    }
+  };
+
+  const [androidJson, vrJson] = await Promise.all([callAndroidPlayer(), callVrPlayer()]);
 
   const active =
-    vrJson?.playabilityStatus?.status === "OK"
-      ? vrJson
-      : iosJson?.playabilityStatus?.status === "OK"
-        ? iosJson
+    androidJson?.playabilityStatus?.status === "OK"
+      ? androidJson
+      : vrJson?.playabilityStatus?.status === "OK"
+        ? vrJson
         : null;
   if (!active) return null;
 
-  const details = active.videoDetails || vrJson?.videoDetails || iosJson?.videoDetails || {};
-  const title = typeof details.title === "string" && details.title.trim() ? details.title : "YouTube Video";
-  const author = typeof details.author === "string" && details.author.trim() ? details.author : "YouTube Creator";
+  const details = active.videoDetails || androidJson?.videoDetails || vrJson?.videoDetails || {};
+  const title =
+    typeof details.title === "string" && details.title.trim() ? details.title : "YouTube Video";
+  const author =
+    typeof details.author === "string" && details.author.trim()
+      ? details.author
+      : "YouTube Creator";
   const durationSec = Math.round(Number(details.lengthSeconds) || 0);
   const thumbs: any[] = details.thumbnail?.thumbnails || [];
   const thumbnail =
@@ -205,7 +276,12 @@ export async function extractYouTubeOnDevice(url: string): Promise<MediaInfo | n
   const formats: MediaFormat[] = [];
   const seen = new Set<string>();
 
-  for (const f of Array.isArray(vrJson?.streamingData?.formats) ? vrJson.streamingData.formats : []) {
+  const progList: any[] = [
+    ...(Array.isArray(androidJson?.streamingData?.formats) ? androidJson.streamingData.formats : []),
+    ...(Array.isArray(vrJson?.streamingData?.formats) ? vrJson.streamingData.formats : []),
+  ];
+
+  for (const f of progList) {
     if (typeof f?.url !== "string") continue;
     const h = Number(f.height || 360);
     const qLabel = typeof f.qualityLabel === "string" ? f.qualityLabel : `${h}p`;
@@ -217,19 +293,21 @@ export async function extractYouTubeOnDevice(url: string): Promise<MediaInfo | n
       label: `${qLabel} (MP4 · Video + Audio)`,
       height: h,
       codec: "h264",
-      sizeBytes: Number(f.contentLength) || (durationSec ? Math.round((durationSec / 60) * 10 * 1024 * 1024) : undefined),
+      sizeBytes:
+        Number(f.contentLength) ||
+        (durationSec ? Math.round((durationSec / 60) * 10 * 1024 * 1024) : undefined),
       sizeExact: Boolean(f.contentLength),
       ext: "mp4",
       directUrl: f.url,
     });
   }
 
-  const allAdaptive: any[] = [
-    ...(Array.isArray(vrJson?.streamingData?.adaptiveFormats) ? vrJson.streamingData.adaptiveFormats : []),
-    ...(Array.isArray(iosJson?.streamingData?.adaptiveFormats) ? iosJson.streamingData.adaptiveFormats : []),
-  ];
+  // Adaptive formats from ANDROID_VR (direct URLs that allow full download)
+  const vrAdaptive: any[] = Array.isArray(vrJson?.streamingData?.adaptiveFormats)
+    ? vrJson.streamingData.adaptiveFormats
+    : [];
 
-  const audioSorted = allAdaptive
+  const audioSorted = vrAdaptive
     .filter((f) => typeof f?.url === "string" && String(f?.mimeType || "").startsWith("audio/"))
     .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
   const seenAudio = new Set<string>();
@@ -247,7 +325,9 @@ export async function extractYouTubeOnDevice(url: string): Promise<MediaInfo | n
       label: `${kbps} kbps (${ext.toUpperCase()})`,
       kbps,
       codec: isOpus ? "opus" : "aac",
-      sizeBytes: Number(af.contentLength) || (durationSec ? Math.round((kbps * 1000 * durationSec) / 8) : undefined),
+      sizeBytes:
+        Number(af.contentLength) ||
+        (durationSec ? Math.round((kbps * 1000 * durationSec) / 8) : undefined),
       sizeExact: Boolean(af.contentLength),
       ext,
       directUrl: af.url,
@@ -255,7 +335,7 @@ export async function extractYouTubeOnDevice(url: string): Promise<MediaInfo | n
     if (seenAudio.size >= 3) break;
   }
 
-  const videoOnly = allAdaptive
+  const videoOnly = vrAdaptive
     .filter((f) => typeof f?.url === "string" && String(f?.mimeType || "").startsWith("video/mp4"))
     .sort((a, b) => Number(b.height || 0) - Number(a.height || 0));
   for (const vf of videoOnly) {
