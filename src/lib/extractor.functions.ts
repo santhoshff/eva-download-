@@ -267,13 +267,16 @@ export const getMediaInfo = createServerFn({ method: "POST" })
               id: f.id,
               kind: f.kind,
               label: f.label,
-              height: /(\d{3,4})p/.exec(f.label)?.[1] ? Number(/(\d{3,4})p/.exec(f.label)?.[1]) : undefined,
+              height:
+                f.height ??
+                (/(\d{3,4})p/.exec(f.label)?.[1] ? Number(/(\d{3,4})p/.exec(f.label)?.[1]) : undefined),
               hdr: /hdr/i.test(f.label) || undefined,
-              codec: f.ext === "m4a" ? "aac" : f.ext,
+              codec: f.codec ?? (f.ext === "m4a" ? "aac" : f.ext),
               sizeBytes: f.sizeBytes,
-              sizeExact: false,
+              sizeExact: f.sizeExact ?? false,
               ext: f.ext,
               directUrl: f.directUrl,
+              audioUrl: f.audioUrl,
             })),
             demo: false,
           };

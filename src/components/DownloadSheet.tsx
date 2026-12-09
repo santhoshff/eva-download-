@@ -19,10 +19,12 @@ import {
 import { SubtitlePanel } from "./SubtitlePanel";
 import { saveBlob } from "@/lib/saveFile";
 import {
+  downloadMuxedNatively,
   downloadUrlNatively,
   extractYouTubeOnDevice,
   hasNativeDirectDownloader,
   hasNativeHttp,
+  hasNativeMuxer,
 } from "@/lib/androidNative";
 
 type Stage =
@@ -72,6 +74,11 @@ export function DownloadSheet({ url, onClose }: Props) {
 
   const [modePicked, setModePicked] = useState<DownloadMode | null>(null);
   const [formatId, setFormatId] = useState<string | null>(null);
+  const [canMuxOnDevice, setCanMuxOnDevice] = useState(false);
+
+  useEffect(() => {
+    setCanMuxOnDevice(hasNativeMuxer());
+  }, []);
   const [selectedPhotos, setSelectedPhotos] = useState<Set<string> | null>(null);
   const [selectedPlaylistIds, setSelectedPlaylistIds] = useState<Set<string> | null>(null);
   const [playlistPref, setPlaylistPref] = useState<"video" | "audio">("video");
@@ -106,7 +113,18 @@ export function DownloadSheet({ url, onClose }: Props) {
     return [];
   }, [info.data, activeMode]);
 
-  const selected: MediaFormat | undefined = formats.find((f) => f.id === formatId) ?? formats[0];
+  // Prefer highest playable quality up to 1080p Full HD as the default video pick
+  const defaultFormat = useMemo(() => {
+    if (activeMode === "video" || activeMode === "all") {
+      return (
+        formats.find((f) => (f.height ?? 0) > 0 && (f.height ?? 0) <= 1080) ?? formats[0]
+      );
+    }
+    return formats[0];
+  }, [formats, activeMode]);
+
+  const selected: MediaFormat | undefined =
+    formats.find((f) => f.id === formatId) ?? defaultFormat;
 
   const photos: MediaPhoto[] = info.data?.photos ?? [];
   const activePhotoIds = useMemo(() => {
@@ -157,7 +175,7 @@ export function DownloadSheet({ url, onClose }: Props) {
   ) => {
     const fileName = safeFileName(media.title, fmt.ext);
 
-    // 1. Inside Android APK: stream direct CDN URL directly to Downloads/Eva (no Vercel timeout/size limit)
+    // 1. Inside Android APK: stream direct CDN URL (and mux HD video+audio natively if adaptive)
     let nativeReason = "";
     if (fmt.directUrl && !fmt.streamKind && hasNativeDirectDownloader()) {
       const mimeType =
@@ -169,31 +187,62 @@ export function DownloadSheet({ url, onClose }: Props) {
               : "audio/mp4"
           : "video/mp4";
       try {
-        const res = await downloadUrlNatively(
-          fmt.directUrl,
-          media.url,
-          fileName,
-          mimeType,
-          (received, totalBytes, speedBps) => {
-            const total = totalBytes || fmt.sizeBytes;
-            const etaSec =
-              total && total > received && speedBps > 0 ? (total - received) / speedBps : undefined;
-            setStage({
-              kind: "downloading",
-              received,
-              total,
-              pct: total ? Math.min(99, (received / total) * 100) : 0,
-              speedBps,
-              etaSec,
-              note: notePrefix,
-            });
-          },
-          controller.signal,
-        );
+        const res =
+          fmt.audioUrl && fmt.kind === "video" && hasNativeMuxer()
+            ? await downloadMuxedNatively(
+                fmt.directUrl,
+                fmt.audioUrl,
+                media.url,
+                fileName,
+                mimeType,
+                (received, totalBytes, speedBps) => {
+                  const total = totalBytes || fmt.sizeBytes;
+                  const etaSec =
+                    total && total > received && speedBps > 0
+                      ? (total - received) / speedBps
+                      : undefined;
+                  setStage({
+                    kind: "downloading",
+                    received,
+                    total,
+                    pct: total ? Math.min(99, (received / total) * 100) : 0,
+                    speedBps,
+                    etaSec,
+                    note: notePrefix || (total && received >= total * 0.9 ? "Merging audio…" : undefined),
+                  });
+                },
+                controller.signal,
+              )
+            : await downloadUrlNatively(
+                fmt.directUrl,
+                media.url,
+                fileName,
+                mimeType,
+                (received, totalBytes, speedBps) => {
+                  const total = totalBytes || fmt.sizeBytes;
+                  const etaSec =
+                    total && total > received && speedBps > 0
+                      ? (total - received) / speedBps
+                      : undefined;
+                  setStage({
+                    kind: "downloading",
+                    received,
+                    total,
+                    pct: total ? Math.min(99, (received / total) * 100) : 0,
+                    speedBps,
+                    etaSec,
+                    note: notePrefix,
+                  });
+                },
+                controller.signal,
+              );
         return { fileName: res.fileName, sizeBytes: res.sizeBytes };
       } catch (nativeErr) {
         if ((nativeErr as Error).name === "AbortError") throw nativeErr;
         nativeReason = nativeErr instanceof Error ? nativeErr.message : String(nativeErr);
+        if (nativeReason.includes("Unsupported device mux codec")) {
+          throw nativeErr;
+        }
         // Fall through to server proxy if direct CDN rejected or needed server fallback
       }
     }
@@ -301,7 +350,11 @@ export function DownloadSheet({ url, onClose }: Props) {
               (await fetchInfo({ data: { url: entry.url } }))
             : await fetchInfo({ data: { url: entry.url } });
           const fmt =
-            itemMedia.formats.find((f) => f.kind === playlistPref) ?? itemMedia.formats[0];
+            playlistPref === "video"
+              ? itemMedia.formats.find((f) => f.kind === "video" && (f.height ?? 0) <= 1080) ??
+                itemMedia.formats.find((f) => f.kind === "video") ??
+                itemMedia.formats[0]
+              : itemMedia.formats.find((f) => f.kind === "audio") ?? itemMedia.formats[0];
           if (!fmt) continue;
           const out = await downloadOneFormat(
             itemMedia,
@@ -667,7 +720,9 @@ export function DownloadSheet({ url, onClose }: Props) {
                                         : "font-medium text-ink/80")
                                     }
                                   >
-                                    {f.label}
+                                    {f.audioUrl && !canMuxOnDevice
+                                      ? f.label.replace("Video + Audio", "Video only · Audio in APK")
+                                      : f.label}
                                   </span>
                                   {f.hdr && (
                                     <span className="rounded bg-ink/15 px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase text-ink">

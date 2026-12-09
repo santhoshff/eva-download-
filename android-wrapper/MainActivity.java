@@ -7,6 +7,10 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.media.MediaCodec;
+import android.media.MediaExtractor;
+import android.media.MediaFormat;
+import android.media.MediaMuxer;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
@@ -28,12 +32,14 @@ import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Iterator;
 import java.util.Map;
@@ -363,9 +369,236 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    private interface StreamProgressListener {
+        void onChunk(long receivedBytes, long expectedTotalBytes);
+    }
+
+    private long streamUrlToOutput(
+            String urlStr,
+            String headersJson,
+            OutputStream out,
+            AtomicBoolean cancelled,
+            StreamProgressListener listener
+    ) throws Exception {
+        HttpURLConnection conn = null;
+        try {
+            boolean isGoogleVideo = urlStr != null && urlStr.contains("googlevideo.com");
+            long chunkBytes = 2L * 1024L * 1024L;
+            String firstHeaders = isGoogleVideo
+                    ? withRangeHeader(headersJson, 0L, chunkBytes - 1L)
+                    : headersJson;
+
+            conn = openWithRedirects(urlStr, "GET", firstHeaders, null, 15_000, 30_000);
+
+            int status = conn.getResponseCode();
+            if (status < 200 || status >= 300) {
+                throw new Exception("CDN returned HTTP " + status);
+            }
+
+            long crTotal = parseTotalFromContentRange(conn);
+            long total = crTotal > 0 ? crTotal : parseContentLength(conn);
+            byte[] buf = new byte[64 * 1024];
+            long received = 0L;
+
+            if (isGoogleVideo && status == 206 && crTotal > 0) {
+                // Stream 2 MB Range chunks so adaptive YouTube CDN streams never throttle or stall
+                while (true) {
+                    try (InputStream is = conn.getInputStream()) {
+                        int n;
+                        while ((n = is.read(buf)) != -1) {
+                            if (cancelled.get()) {
+                                throw new Exception("ABORTED");
+                            }
+                            out.write(buf, 0, n);
+                            received += n;
+                            if (listener != null) {
+                                listener.onChunk(received, total);
+                            }
+                        }
+                    }
+                    conn.disconnect();
+                    conn = null;
+
+                    if (received >= crTotal) {
+                        break;
+                    }
+                    if (cancelled.get()) {
+                        throw new Exception("ABORTED");
+                    }
+                    long nextEnd = Math.min(crTotal - 1L, received + chunkBytes - 1L);
+                    conn = openWithRedirects(
+                            urlStr,
+                            "GET",
+                            withRangeHeader(headersJson, received, nextEnd),
+                            null,
+                            15_000,
+                            30_000
+                    );
+                    int chunkCode = conn.getResponseCode();
+                    if (chunkCode < 200 || chunkCode >= 300) {
+                        throw new Exception("CDN chunk returned HTTP " + chunkCode);
+                    }
+                }
+            } else {
+                try (InputStream is = conn.getInputStream()) {
+                    int n;
+                    while ((n = is.read(buf)) != -1) {
+                        if (cancelled.get()) {
+                            throw new Exception("ABORTED");
+                        }
+                        out.write(buf, 0, n);
+                        received += n;
+                        if (listener != null) {
+                            listener.onChunk(received, total);
+                        }
+                    }
+                }
+            }
+
+            if (cancelled.get()) {
+                throw new Exception("ABORTED");
+            }
+            out.flush();
+            return received;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static int selectFirstTrack(MediaExtractor extractor, String mimePrefix) {
+        int count = extractor.getTrackCount();
+        for (int i = 0; i < count; i++) {
+            MediaFormat fmt = extractor.getTrackFormat(i);
+            String mime = fmt.getString(MediaFormat.KEY_MIME);
+            if (mime != null && mime.startsWith(mimePrefix)) {
+                extractor.selectTrack(i);
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static void copyTrackSamples(
+            MediaExtractor extractor,
+            MediaMuxer muxer,
+            int outTrackIndex,
+            ByteBuffer buffer,
+            AtomicBoolean cancelled
+    ) throws Exception {
+        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        long lastPts = -1L;
+        while (true) {
+            if (cancelled.get()) {
+                throw new Exception("ABORTED");
+            }
+            int sampleSize = extractor.readSampleData(buffer, 0);
+            if (sampleSize < 0) {
+                break;
+            }
+            long sampleTime = extractor.getSampleTime();
+            if (sampleTime <= lastPts) {
+                sampleTime = lastPts + 1L;
+            }
+            lastPts = sampleTime;
+            info.offset = 0;
+            info.size = sampleSize;
+            info.presentationTimeUs = sampleTime;
+            int rawFlags = extractor.getSampleFlags();
+            info.flags = (rawFlags & MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+                    ? MediaCodec.BUFFER_FLAG_KEY_FRAME
+                    : 0;
+            muxer.writeSampleData(outTrackIndex, buffer, info);
+            extractor.advance();
+        }
+    }
+
+    private static void muxVideoAndAudioMp4(
+            File videoFile,
+            File audioFile,
+            File outFile,
+            AtomicBoolean cancelled
+    ) throws Exception {
+        MediaExtractor vExtractor = new MediaExtractor();
+        MediaExtractor aExtractor = new MediaExtractor();
+        MediaMuxer muxer = null;
+        boolean muxerStarted = false;
+        try {
+            vExtractor.setDataSource(videoFile.getAbsolutePath());
+            aExtractor.setDataSource(audioFile.getAbsolutePath());
+
+            int vIdx = selectFirstTrack(vExtractor, "video/");
+            int aIdx = selectFirstTrack(aExtractor, "audio/");
+            if (vIdx < 0) {
+                throw new Exception("No video track found in stream");
+            }
+            if (aIdx < 0) {
+                throw new Exception("No audio track found in stream");
+            }
+
+            MediaFormat vFmt = vExtractor.getTrackFormat(vIdx);
+            MediaFormat aFmt = aExtractor.getTrackFormat(aIdx);
+            muxer = new MediaMuxer(outFile.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+            int outVTrack;
+            int outATrack;
+            try {
+                outVTrack = muxer.addTrack(vFmt);
+                outATrack = muxer.addTrack(aFmt);
+            } catch (Exception codecErr) {
+                String vMime = vFmt.getString(MediaFormat.KEY_MIME);
+                throw new Exception("Unsupported device mux codec (" + vMime + "); try 1080p or 720p");
+            }
+            muxer.start();
+            muxerStarted = true;
+
+            ByteBuffer buf = ByteBuffer.allocateDirect(1024 * 1024);
+            copyTrackSamples(vExtractor, muxer, outVTrack, buf, cancelled);
+            copyTrackSamples(aExtractor, muxer, outATrack, buf, cancelled);
+        } finally {
+            try {
+                vExtractor.release();
+            } catch (Exception ignored) {
+            }
+            try {
+                aExtractor.release();
+            } catch (Exception ignored) {
+            }
+            if (muxer != null) {
+                try {
+                    if (muxerStarted) {
+                        muxer.stop();
+                    }
+                } catch (Exception ignored) {
+                }
+                try {
+                    muxer.release();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private void emitDownloadProgress(String jobId, long received, long total, long startNs) {
+        try {
+            double elapsedSec = Math.max(0.15, (System.nanoTime() - startNs) / 1e9);
+            JSONObject prog = new JSONObject();
+            prog.put("type", "dl_progress");
+            prog.put("jobId", jobId);
+            prog.put("received", received);
+            prog.put("total", total > 0 ? total : 0);
+            prog.put("speedBps", received / elapsedSec);
+            emitJsEvent(prog);
+        } catch (Exception ignored) {
+        }
+    }
+
     public class EvaDownloadBridge {
         @JavascriptInterface
         public boolean isEvaNative() {
+            return true;
+        }
+
+        @JavascriptInterface
+        public boolean hasNativeMuxer() {
             return true;
         }
 
@@ -414,110 +647,28 @@ public class MainActivity extends BridgeActivity {
             AtomicBoolean cancelled = new AtomicBoolean(false);
             activeDownloadCancels.put(jobId, cancelled);
             bgExecutor.execute(() -> {
-                HttpURLConnection conn = null;
                 PendingSave target = null;
                 try {
-                    boolean isGoogleVideo = urlStr != null && urlStr.contains("googlevideo.com");
-                    long chunkBytes = 2L * 1024L * 1024L;
-                    String firstHeaders = isGoogleVideo
-                            ? withRangeHeader(headersJson, 0L, chunkBytes - 1L)
-                            : headersJson;
-
-                    conn = openWithRedirects(urlStr, "GET", firstHeaders, null, 15_000, 30_000);
-
-                    int status = conn.getResponseCode();
-                    if (status < 200 || status >= 300) {
-                        throw new Exception("CDN returned HTTP " + status);
-                    }
-
-                    long crTotal = parseTotalFromContentRange(conn);
-                    long total = crTotal > 0 ? crTotal : parseContentLength(conn);
                     target = createDownloadTarget(fileName, mimeType);
                     if (target == null) {
                         throw new Exception("Could not create file in Downloads/Eva");
                     }
 
-                    byte[] buf = new byte[64 * 1024];
-                    long received = 0;
                     long startNs = System.nanoTime();
-                    long lastEmitMs = 0;
-
-                    if (isGoogleVideo && status == 206 && crTotal > 0) {
-                        // Stream 2 MB Range chunks so adaptive YouTube CDN streams never throttle or stall
-                        while (true) {
-                            InputStream is = conn.getInputStream();
-                            int n;
-                            while ((n = is.read(buf)) != -1) {
-                                if (cancelled.get()) {
-                                    throw new Exception("ABORTED");
-                                }
-                                target.stream.write(buf, 0, n);
-                                received += n;
+                    long[] lastEmitMs = new long[]{0L};
+                    long received = streamUrlToOutput(
+                            urlStr,
+                            headersJson,
+                            target.stream,
+                            cancelled,
+                            (got, total) -> {
                                 long nowMs = System.currentTimeMillis();
-                                if (nowMs - lastEmitMs >= 140) {
-                                    lastEmitMs = nowMs;
-                                    double elapsedSec = Math.max(0.15, (System.nanoTime() - startNs) / 1e9);
-                                    JSONObject prog = new JSONObject();
-                                    prog.put("type", "dl_progress");
-                                    prog.put("jobId", jobId);
-                                    prog.put("received", received);
-                                    prog.put("total", total > 0 ? total : 0);
-                                    prog.put("speedBps", received / elapsedSec);
-                                    emitJsEvent(prog);
+                                if (nowMs - lastEmitMs[0] >= 140) {
+                                    lastEmitMs[0] = nowMs;
+                                    emitDownloadProgress(jobId, got, total, startNs);
                                 }
                             }
-                            is.close();
-                            conn.disconnect();
-                            conn = null;
-
-                            if (received >= crTotal) {
-                                break;
-                            }
-                            if (cancelled.get()) {
-                                throw new Exception("ABORTED");
-                            }
-                            long nextEnd = Math.min(crTotal - 1L, received + chunkBytes - 1L);
-                            conn = openWithRedirects(
-                                    urlStr,
-                                    "GET",
-                                    withRangeHeader(headersJson, received, nextEnd),
-                                    null,
-                                    15_000,
-                                    30_000
-                            );
-                            int chunkCode = conn.getResponseCode();
-                            if (chunkCode < 200 || chunkCode >= 300) {
-                                throw new Exception("CDN chunk returned HTTP " + chunkCode);
-                            }
-                        }
-                    } else {
-                        InputStream is = conn.getInputStream();
-                        int n;
-                        while ((n = is.read(buf)) != -1) {
-                            if (cancelled.get()) {
-                                throw new Exception("ABORTED");
-                            }
-                            target.stream.write(buf, 0, n);
-                            received += n;
-                            long nowMs = System.currentTimeMillis();
-                            if (nowMs - lastEmitMs >= 140) {
-                                lastEmitMs = nowMs;
-                                double elapsedSec = Math.max(0.15, (System.nanoTime() - startNs) / 1e9);
-                                JSONObject prog = new JSONObject();
-                                prog.put("type", "dl_progress");
-                                prog.put("jobId", jobId);
-                                prog.put("received", received);
-                                prog.put("total", total > 0 ? total : 0);
-                                prog.put("speedBps", received / elapsedSec);
-                                emitJsEvent(prog);
-                            }
-                        }
-                        is.close();
-                    }
-
-                    if (cancelled.get()) {
-                        throw new Exception("ABORTED");
-                    }
+                    );
 
                     finalizeDownloadTarget(target);
                     JSONObject done = new JSONObject();
@@ -539,7 +690,116 @@ public class MainActivity extends BridgeActivity {
                     }
                 } finally {
                     activeDownloadCancels.remove(jobId);
-                    if (conn != null) conn.disconnect();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void downloadMuxedDirect(
+                String jobId,
+                String videoUrl,
+                String videoHeadersJson,
+                String audioUrl,
+                String audioHeadersJson,
+                String fileName,
+                String mimeType
+        ) {
+            AtomicBoolean cancelled = new AtomicBoolean(false);
+            activeDownloadCancels.put(jobId, cancelled);
+            bgExecutor.execute(() -> {
+                PendingSave target = null;
+                File cacheDir = getCacheDir();
+                File videoTmp = new File(cacheDir, "eva-v-" + jobId + ".mp4");
+                File audioTmp = new File(cacheDir, "eva-a-" + jobId + ".m4a");
+                File muxedTmp = new File(cacheDir, "eva-m-" + jobId + ".mp4");
+                try {
+                    long startNs = System.nanoTime();
+                    long[] lastEmitMs = new long[]{0L};
+                    long[] videoExpected = new long[]{0L};
+
+                    long videoBytes;
+                    try (FileOutputStream vos = new FileOutputStream(videoTmp)) {
+                        videoBytes = streamUrlToOutput(
+                                videoUrl,
+                                videoHeadersJson,
+                                vos,
+                                cancelled,
+                                (got, total) -> {
+                                    if (total > 0) videoExpected[0] = total;
+                                    long nowMs = System.currentTimeMillis();
+                                    if (nowMs - lastEmitMs[0] >= 140) {
+                                        lastEmitMs[0] = nowMs;
+                                        long estTotal = videoExpected[0] > 0 ? Math.round(videoExpected[0] * 1.12) : 0L;
+                                        emitDownloadProgress(jobId, got, estTotal, startNs);
+                                    }
+                                }
+                        );
+                    }
+
+                    long audioBytes;
+                    try (FileOutputStream aos = new FileOutputStream(audioTmp)) {
+                        audioBytes = streamUrlToOutput(
+                                audioUrl,
+                                audioHeadersJson,
+                                aos,
+                                cancelled,
+                                (got, aTotal) -> {
+                                    long nowMs = System.currentTimeMillis();
+                                    if (nowMs - lastEmitMs[0] >= 140) {
+                                        lastEmitMs[0] = nowMs;
+                                        long combinedTotal = (aTotal > 0) ? (videoBytes + aTotal) : 0L;
+                                        emitDownloadProgress(jobId, videoBytes + got, combinedTotal, startNs);
+                                    }
+                                }
+                        );
+                    }
+
+                    long combined = videoBytes + audioBytes;
+                    emitDownloadProgress(jobId, Math.round(combined * 0.96), combined, startNs);
+
+                    muxVideoAndAudioMp4(videoTmp, audioTmp, muxedTmp, cancelled);
+
+                    target = createDownloadTarget(fileName, mimeType);
+                    if (target == null) {
+                        throw new Exception("Could not create file in Downloads/Eva");
+                    }
+
+                    long savedSize = 0L;
+                    byte[] copyBuf = new byte[64 * 1024];
+                    try (FileInputStream fis = new FileInputStream(muxedTmp)) {
+                        int n;
+                        while ((n = fis.read(copyBuf)) != -1) {
+                            if (cancelled.get()) {
+                                throw new Exception("ABORTED");
+                            }
+                            target.stream.write(copyBuf, 0, n);
+                            savedSize += n;
+                        }
+                    }
+
+                    finalizeDownloadTarget(target);
+                    JSONObject done = new JSONObject();
+                    done.put("type", "dl_done");
+                    done.put("jobId", jobId);
+                    done.put("fileName", target.fileName);
+                    done.put("sizeBytes", savedSize);
+                    emitJsEvent(done);
+                } catch (Exception e) {
+                    discardDownloadTarget(target);
+                    try {
+                        JSONObject err = new JSONObject();
+                        err.put("type", "dl_error");
+                        err.put("jobId", jobId);
+                        err.put("aborted", cancelled.get());
+                        err.put("error", e.getMessage() != null ? e.getMessage() : "HD muxing failed");
+                        emitJsEvent(err);
+                    } catch (Exception ignored) {
+                    }
+                } finally {
+                    activeDownloadCancels.remove(jobId);
+                    videoTmp.delete();
+                    audioTmp.delete();
+                    muxedTmp.delete();
                 }
             });
         }

@@ -1,4 +1,5 @@
 import type { MediaFormat, MediaInfo } from "./media";
+import { buildYouTubeFormatList, type RawYouTubeFormat } from "./youtubeFormats";
 import {
   ANDROID_VR_UA,
   ANDROID_YT_UA,
@@ -6,8 +7,11 @@ import {
   getGoogleVideoHeaders,
 } from "./youtubeConstants";
 
+const VISIONOS_UA = "com.google.ios.youtube/1.0 (Apple Vision; U; CPU visionOS 1_0 like Mac OS X)";
+
 interface AndroidBridge {
   isEvaNative?: () => boolean;
+  hasNativeMuxer?: () => boolean;
   httpRequestAsync?: (
     reqId: string,
     url: string,
@@ -19,6 +23,15 @@ interface AndroidBridge {
     jobId: string,
     url: string,
     headersJson: string,
+    fileName: string,
+    mimeType: string,
+  ) => void;
+  downloadMuxedDirect?: (
+    jobId: string,
+    videoUrl: string,
+    videoHeadersJson: string,
+    audioUrl: string,
+    audioHeadersJson: string,
     fileName: string,
     mimeType: string,
   ) => void;
@@ -95,6 +108,10 @@ export function hasNativeHttp(): boolean {
 
 export function hasNativeDirectDownloader(): boolean {
   return Boolean(getBridge()?.downloadUrlDirect);
+}
+
+export function hasNativeMuxer(): boolean {
+  return Boolean(getBridge()?.hasNativeMuxer?.() && getBridge()?.downloadMuxedDirect);
 }
 
 export function nativeHttpRequest(
@@ -219,10 +236,17 @@ export async function extractYouTubeOnDevice(url: string): Promise<MediaInfo | n
   const callVrPlayer = async () => {
     try {
       const res = await nativeHttpRequest(
-        "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+        "https://www.youtube.com/youtubei/v1/player?prettyPrint=false&alt=json",
         {
           method: "POST",
-          headers: { "Content-Type": "application/json", "User-Agent": ANDROID_VR_UA },
+          headers: {
+            "Content-Type": "application/json",
+            "User-Agent": ANDROID_VR_UA,
+            Origin: "https://www.youtube.com",
+            "X-Goog-Api-Format-Version": "2",
+            "X-YouTube-Client-Name": "28",
+            "X-YouTube-Client-Version": "1.60.19",
+          },
           body: JSON.stringify({
             context: {
               client: {
@@ -250,17 +274,64 @@ export async function extractYouTubeOnDevice(url: string): Promise<MediaInfo | n
     }
   };
 
+  const callVisionOsPlayer = async () => {
+    try {
+      const res = await nativeHttpRequest(
+        "https://www.youtube.com/youtubei/v1/player?prettyPrint=false&alt=json",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "User-Agent": VISIONOS_UA,
+          },
+          body: JSON.stringify({
+            context: {
+              client: {
+                clientName: "VISIONOS",
+                clientVersion: "0.1",
+                osName: "visionOS",
+                osVersion: "1.0",
+                deviceMake: "Apple",
+                deviceModel: "RealityDevice14,1",
+                hl: "en",
+                gl: "US",
+              },
+            },
+            videoId,
+            contentCheckOk: true,
+            racyCheckOk: true,
+          }),
+        },
+      );
+      if (!res.ok) return null;
+      return JSON.parse(res.body) as any;
+    } catch {
+      return null;
+    }
+  };
+
   const [androidJson, vrJson] = await Promise.all([callAndroidPlayer(), callVrPlayer()]);
 
+  const vrAdaptiveOk =
+    vrJson?.playabilityStatus?.status === "OK" &&
+    Array.isArray(vrJson?.streamingData?.adaptiveFormats) &&
+    vrJson.streamingData.adaptiveFormats.some((f: any) => typeof f?.url === "string");
+
+  // Only query VISIONOS if ANDROID_VR did not return adaptive HD streams
+  const visionJson = vrAdaptiveOk ? null : await callVisionOsPlayer();
+
   const active =
-    androidJson?.playabilityStatus?.status === "OK"
-      ? androidJson
-      : vrJson?.playabilityStatus?.status === "OK"
-        ? vrJson
-        : null;
+    vrJson?.playabilityStatus?.status === "OK"
+      ? vrJson
+      : visionJson?.playabilityStatus?.status === "OK"
+        ? visionJson
+        : androidJson?.playabilityStatus?.status === "OK"
+          ? androidJson
+          : null;
   if (!active) return null;
 
-  const details = active.videoDetails || androidJson?.videoDetails || vrJson?.videoDetails || {};
+  const details =
+    active.videoDetails || androidJson?.videoDetails || vrJson?.videoDetails || visionJson?.videoDetails || {};
   const title =
     typeof details.title === "string" && details.title.trim() ? details.title : "YouTube Video";
   const author =
@@ -273,101 +344,31 @@ export async function extractYouTubeOnDevice(url: string): Promise<MediaInfo | n
     (typeof thumbs[thumbs.length - 1]?.url === "string" ? thumbs[thumbs.length - 1].url : "") ||
     `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
 
-  const formats: MediaFormat[] = [];
-  const seen = new Set<string>();
-
-  const progList: any[] = [
+  const progList: RawYouTubeFormat[] = [
     ...(Array.isArray(androidJson?.streamingData?.formats) ? androidJson.streamingData.formats : []),
     ...(Array.isArray(vrJson?.streamingData?.formats) ? vrJson.streamingData.formats : []),
+    ...(Array.isArray(visionJson?.streamingData?.formats) ? visionJson.streamingData.formats : []),
   ];
 
-  for (const f of progList) {
-    if (typeof f?.url !== "string") continue;
-    const h = Number(f.height || 360);
-    const qLabel = typeof f.qualityLabel === "string" ? f.qualityLabel : `${h}p`;
-    if (seen.has(`prog-${qLabel}`)) continue;
-    seen.add(`prog-${qLabel}`);
-    formats.push({
-      id: `yt-prog-${f.itag || qLabel}`,
-      kind: "video",
-      label: `${qLabel} (MP4 · Video + Audio)`,
-      height: h,
-      codec: "h264",
-      sizeBytes:
-        Number(f.contentLength) ||
-        (durationSec ? Math.round((durationSec / 60) * 10 * 1024 * 1024) : undefined),
-      sizeExact: Boolean(f.contentLength),
-      ext: "mp4",
-      directUrl: f.url,
-    });
-  }
+  const allAdaptive: RawYouTubeFormat[] = [
+    ...(vrJson?.playabilityStatus?.status === "OK" && Array.isArray(vrJson?.streamingData?.adaptiveFormats)
+      ? vrJson.streamingData.adaptiveFormats
+      : []),
+    ...(visionJson?.playabilityStatus?.status === "OK" &&
+    Array.isArray(visionJson?.streamingData?.adaptiveFormats)
+      ? visionJson.streamingData.adaptiveFormats
+      : []),
+    ...(androidJson?.playabilityStatus?.status === "OK" &&
+    Array.isArray(androidJson?.streamingData?.adaptiveFormats)
+      ? androidJson.streamingData.adaptiveFormats
+      : []),
+  ];
 
-  // Adaptive formats from ANDROID_VR (direct URLs that allow full download)
-  const vrAdaptive: any[] = Array.isArray(vrJson?.streamingData?.adaptiveFormats)
-    ? vrJson.streamingData.adaptiveFormats
-    : [];
-
-  const audioSorted = vrAdaptive
-    .filter((f) => typeof f?.url === "string" && String(f?.mimeType || "").startsWith("audio/"))
-    .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
-  const seenAudio = new Set<string>();
-  for (const af of audioSorted) {
-    const mime = String(af.mimeType || "").toLowerCase();
-    const isOpus = mime.includes("opus") || mime.includes("webm");
-    const kbps = Math.round(Number(af.bitrate || 0) / 1000) || (isOpus ? 160 : 128);
-    const ext = isOpus ? "webm" : "m4a";
-    const key = `${ext}-${Math.round(kbps / 16)}`;
-    if (seenAudio.has(key)) continue;
-    seenAudio.add(key);
-    formats.push({
-      id: `yt-audio-${af.itag || key}`,
-      kind: "audio",
-      label: `${kbps} kbps (${ext.toUpperCase()})`,
-      kbps,
-      codec: isOpus ? "opus" : "aac",
-      sizeBytes:
-        Number(af.contentLength) ||
-        (durationSec ? Math.round((kbps * 1000 * durationSec) / 8) : undefined),
-      sizeExact: Boolean(af.contentLength),
-      ext,
-      directUrl: af.url,
-    });
-    if (seenAudio.size >= 3) break;
-  }
-
-  const videoOnly = vrAdaptive
-    .filter((f) => typeof f?.url === "string" && String(f?.mimeType || "").startsWith("video/mp4"))
-    .sort((a, b) => Number(b.height || 0) - Number(a.height || 0));
-  for (const vf of videoOnly) {
-    const h = Number(vf.height || 0);
-    if (h < 720) continue;
-    const qLabel = typeof vf.qualityLabel === "string" ? vf.qualityLabel : `${h}p`;
-    if (seen.has(`vo-${h}`)) continue;
-    seen.add(`vo-${h}`);
-    formats.push({
-      id: `yt-hd-${vf.itag || h}`,
-      kind: "video",
-      label: `${qLabel} (Video only · No audio)`,
-      height: h,
-      codec: "h264",
-      sizeBytes: Number(vf.contentLength) || undefined,
-      sizeExact: Boolean(vf.contentLength),
-      ext: "mp4",
-      directUrl: vf.url,
-    });
-    if (seen.size >= 5) break;
-  }
-
-  if (!formats.some((f) => f.kind === "audio") && formats[0]?.directUrl) {
-    formats.push({
-      id: "yt-audio-prog",
-      kind: "audio",
-      label: "Original Audio (M4A)",
-      codec: "aac",
-      ext: "m4a",
-      directUrl: formats[0].directUrl,
-    });
-  }
+  const formats: MediaFormat[] = buildYouTubeFormatList({
+    progList,
+    allAdaptive,
+    durationSec,
+  });
 
   if (formats.length === 0) return null;
 
@@ -431,5 +432,65 @@ export function downloadUrlNatively(
       },
     });
     bridge.downloadUrlDirect!(jobId, directUrl, JSON.stringify(headers), fileName, mimeType);
+  });
+}
+
+export function downloadMuxedNatively(
+  videoUrl: string,
+  audioUrl: string,
+  pageUrl: string,
+  fileName: string,
+  mimeType: string,
+  onProgress: (received: number, total: number, speedBps: number) => void,
+  signal?: AbortSignal,
+): Promise<{ fileName: string; sizeBytes: number }> {
+  const bridge = getBridge();
+  if (!bridge?.downloadMuxedDirect) {
+    return Promise.reject(new Error("Native HD muxer unavailable"));
+  }
+  ensureDispatcher();
+  const jobId = `mux-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const buildHdrs = (u: string) =>
+    u.includes("googlevideo.com")
+      ? getGoogleVideoHeaders(u)
+      : {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          Accept: "*/*",
+          Referer: pageUrl,
+        };
+
+  return new Promise((resolve, reject) => {
+    const onAbort = () => bridge.cancelNativeDownload?.(jobId);
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        const err = new Error("Download cancelled.");
+        err.name = "AbortError";
+        reject(err);
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    dlWaiters.set(jobId, {
+      onProgress,
+      resolve: (res) => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve(res);
+      },
+      reject: (err) => {
+        signal?.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    });
+    bridge.downloadMuxedDirect!(
+      jobId,
+      videoUrl,
+      JSON.stringify(buildHdrs(videoUrl)),
+      audioUrl,
+      JSON.stringify(buildHdrs(audioUrl)),
+      fileName,
+      mimeType,
+    );
   });
 }

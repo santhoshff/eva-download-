@@ -8,6 +8,7 @@ import {
   extractYouTubeId,
   getGoogleVideoHeaders,
 } from "./youtubeConstants";
+import { buildYouTubeFormatList, type RawYouTubeFormat } from "./youtubeFormats";
 export {
   ANDROID_VR_UA,
   ANDROID_YT_UA,
@@ -178,9 +179,13 @@ export interface YouTubeFormat {
   kind: "video" | "audio";
   label: string;
   sizeBytes?: number | undefined;
+  sizeExact?: boolean | undefined;
+  height?: number | undefined;
+  codec?: string | undefined;
   ext: string;
   directUrl?: string | undefined;
-  streamKind?: "hls" | undefined;
+  audioUrl?: string | undefined;
+  streamKind?: "hls" | "dash" | undefined;
 }
 
 export interface YouTubeMedia {
@@ -666,10 +671,42 @@ async function extractViaDirectInnertube(videoId: string): Promise<YouTubeMedia 
 
   const androidOk = androidJson?.playabilityStatus?.status === "OK" ? androidJson : null;
   const vrOk = vrJson?.playabilityStatus?.status === "OK" ? vrJson : null;
-  const active = androidOk || vrOk;
+  const vrHasAdaptive =
+    vrOk &&
+    Array.isArray(vrOk?.streamingData?.adaptiveFormats) &&
+    vrOk.streamingData.adaptiveFormats.some((f: any) => typeof f?.url === "string");
+
+  // Try VISIONOS 0.1 only when ANDROID_VR returned no adaptive video/audio URLs
+  const visionJson = vrHasAdaptive
+    ? null
+    : await fetchPlayer(
+        {
+          videoId,
+          racyCheckOk: true,
+          contentCheckOk: true,
+          context: {
+            client: {
+              hl: "en",
+              gl: "US",
+              clientName: "VISIONOS",
+              clientVersion: "0.1",
+              osName: "visionOS",
+              osVersion: "1.0",
+              deviceMake: "Apple",
+              deviceModel: "RealityDevice14,1",
+            },
+          },
+        },
+        "com.google.ios.youtube/1.0 (Apple Vision; U; CPU visionOS 1_0 like Mac OS X)",
+        "101",
+        "0.1",
+      );
+  const visionOk = visionJson?.playabilityStatus?.status === "OK" ? visionJson : null;
+
+  const active = vrOk || visionOk || androidOk;
   if (!active) return null;
 
-  const details = active.videoDetails || androidJson?.videoDetails || vrJson?.videoDetails || {};
+  const details = active.videoDetails || androidJson?.videoDetails || vrJson?.videoDetails || visionJson?.videoDetails || {};
   const title = typeof details.title === "string" && details.title.trim() ? details.title : "YouTube Video";
   const author = typeof details.author === "string" && details.author.trim() ? details.author : "YouTube Creator";
   const durationSec = Math.round(Number(details.lengthSeconds) || 0);
@@ -678,95 +715,23 @@ async function extractViaDirectInnertube(videoId: string): Promise<YouTubeMedia 
     (typeof thumbs[thumbs.length - 1]?.url === "string" ? thumbs[thumbs.length - 1].url : "") ||
     `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
 
-  const formats: YouTubeFormat[] = [];
-  const seenLabels = new Set<string>();
-
-  // 1. Progressive MP4 (Video + Audio combined) from ANDROID and ANDROID_VR
-  const progList: any[] = [
+  const progList: RawYouTubeFormat[] = [
     ...(Array.isArray(androidOk?.streamingData?.formats) ? androidOk.streamingData.formats : []),
     ...(Array.isArray(vrOk?.streamingData?.formats) ? vrOk.streamingData.formats : []),
+    ...(Array.isArray(visionOk?.streamingData?.formats) ? visionOk.streamingData.formats : []),
   ];
-  for (const f of progList) {
-    if (typeof f?.url !== "string") continue;
-    const h = Number(f.height || 360);
-    const qLabel = typeof f.qualityLabel === "string" ? f.qualityLabel : `${h}p`;
-    const key = `prog-${qLabel}`;
-    if (seenLabels.has(key)) continue;
-    seenLabels.add(key);
-    formats.push({
-      id: `yt-prog-${f.itag || qLabel}`,
-      kind: "video",
-      label: `${qLabel} (MP4 · Video + Audio)`,
-      sizeBytes: Number(f.contentLength) || (durationSec ? Math.round((durationSec / 60) * 10 * 1024 * 1024) : undefined),
-      ext: "mp4",
-      directUrl: f.url,
-    });
-  }
 
-  // 2. Audio-only streams (M4A / WebM Opus) from ANDROID or ANDROID_VR
-  const allAdaptive: any[] = [
-    ...(Array.isArray(androidOk?.streamingData?.adaptiveFormats) ? androidOk.streamingData.adaptiveFormats : []),
+  const allAdaptive: RawYouTubeFormat[] = [
     ...(Array.isArray(vrOk?.streamingData?.adaptiveFormats) ? vrOk.streamingData.adaptiveFormats : []),
+    ...(Array.isArray(visionOk?.streamingData?.adaptiveFormats) ? visionOk.streamingData.adaptiveFormats : []),
+    ...(Array.isArray(androidOk?.streamingData?.adaptiveFormats) ? androidOk.streamingData.adaptiveFormats : []),
   ];
 
-  const audioSorted = allAdaptive
-    .filter((f) => typeof f?.url === "string" && String(f?.mimeType || "").startsWith("audio/"))
-    .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
-
-  const seenAudio = new Set<string>();
-  for (const af of audioSorted) {
-    const mime = String(af.mimeType || "").toLowerCase();
-    const isOpus = mime.includes("opus") || mime.includes("webm");
-    const kbps = Math.round(Number(af.bitrate || 0) / 1000) || (isOpus ? 160 : 128);
-    const ext = isOpus ? "webm" : "m4a";
-    const key = `${ext}-${Math.round(kbps / 16)}`;
-    if (seenAudio.has(key)) continue;
-    seenAudio.add(key);
-    formats.push({
-      id: `yt-audio-${af.itag || key}`,
-      kind: "audio",
-      label: `${kbps} kbps (${ext.toUpperCase()})`,
-      sizeBytes: Number(af.contentLength) || (durationSec ? Math.round((kbps * 1000 * durationSec) / 8) : undefined),
-      ext,
-      directUrl: af.url,
-    });
-    if (seenAudio.size >= 3) break;
-  }
-
-  // 3. Adaptive HD video-only streams (marked honestly so user knows they lack audio unless muxed)
-  const videoOnly = allAdaptive
-    .filter((f) => typeof f?.url === "string" && String(f?.mimeType || "").startsWith("video/mp4"))
-    .sort((a, b) => Number(b.height || 0) - Number(a.height || 0));
-
-  for (const vf of videoOnly) {
-    const h = Number(vf.height || 0);
-    if (h < 720) continue;
-    const qLabel = typeof vf.qualityLabel === "string" ? vf.qualityLabel : `${h}p`;
-    const key = `vo-${h}`;
-    if (seenLabels.has(key)) continue;
-    seenLabels.add(key);
-    formats.push({
-      id: `yt-hd-${vf.itag || h}`,
-      kind: "video",
-      label: `${qLabel} (Video only · No audio)`,
-      sizeBytes: Number(vf.contentLength) || undefined,
-      ext: "mp4",
-      directUrl: vf.url,
-    });
-    if (seenLabels.size >= 5) break;
-  }
-
-  // 4. Fallback audio from progressive stream if adaptive audio wasn't found
-  if (!formats.some((f) => f.kind === "audio") && formats[0]?.directUrl) {
-    formats.push({
-      id: "yt-audio-prog",
-      kind: "audio",
-      label: "Original Audio (M4A)",
-      sizeBytes: durationSec ? Math.round((durationSec / 60) * 1.5 * 1024 * 1024) : undefined,
-      ext: "m4a",
-      directUrl: formats[0].directUrl,
-    });
-  }
+  const formats: YouTubeFormat[] = buildYouTubeFormatList({
+    progList,
+    allAdaptive,
+    durationSec,
+  });
 
   if (formats.length === 0) return null;
 
@@ -880,109 +845,42 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
       const thumbnail =
         thumbs[thumbs.length - 1]?.url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
 
-      const formats: YouTubeFormat[] = [];
-      const seenLabels = new Set<string>();
+      const toRawFormat = async (f: any, player: any): Promise<RawYouTubeFormat | null> => {
+        const directUrl = await decipherFormatUrl(f, player);
+        if (!directUrl) return null;
+        return {
+          itag: Number(f.itag) || undefined,
+          url: directUrl,
+          mimeType: typeof f.mime_type === "string" ? f.mime_type : typeof f.mimeType === "string" ? f.mimeType : undefined,
+          height: f.height || (f.quality_label ? parseInt(String(f.quality_label), 10) : undefined),
+          qualityLabel: typeof f.quality_label === "string" ? f.quality_label : undefined,
+          fps: Number(f.fps) || undefined,
+          bitrate: Number(f.bitrate) || undefined,
+          contentLength: f.content_length ?? f.contentLength,
+        };
+      };
 
-      // Progressive video formats (contains BOTH video and audio)
       const progPairs: Array<{ f: any; player: any }> = [
         ...(androidUsable?.streaming_data?.formats || []).map((f: any) => ({ f, player: androidYt?.session?.player })),
         ...(tvUsable?.streaming_data?.formats || []).map((f: any) => ({ f, player: tvYt?.session?.player })),
       ];
 
-      for (const { f, player } of progPairs) {
-        const directUrl = await decipherFormatUrl(f, player);
-        if (directUrl) {
-          const height = f.height || (f.quality_label ? parseInt(f.quality_label, 10) : 360);
-          const label = f.quality_label || `${height}p`;
-          const displayLabel = `${label} (MP4 · Video + Audio)`;
-          if (!seenLabels.has(label)) {
-            seenLabels.add(label);
-            formats.push({
-              id: `yt-prog-${f.itag || label}`,
-              kind: "video",
-              label: displayLabel,
-              sizeBytes:
-                Number(f.content_length) || Math.round((durationSec / 60) * 12 * 1024 * 1024),
-              ext: "mp4",
-              directUrl,
-            });
-          }
-        }
-      }
-
-      // Adaptive HD video-only formats (marked honestly)
-      const adaptiveVideo: Array<{ f: any; player: any }> = [
-        ...(androidUsable?.streaming_data?.adaptive_formats || [])
-          .filter((a: any) => a?.has_video && !a?.has_audio)
-          .map((f: any) => ({ f, player: androidYt?.session?.player })),
-        ...(tvUsable?.streaming_data?.adaptive_formats || [])
-          .filter((a: any) => a?.has_video && !a?.has_audio)
-          .map((f: any) => ({ f, player: tvYt?.session?.player })),
-        ...(iosUsable?.streaming_data?.adaptive_formats || [])
-          .filter((a: any) => a?.has_video && !a?.has_audio)
-          .map((f: any) => ({ f, player: iosYt?.session?.player })),
+      const adapPairs: Array<{ f: any; player: any }> = [
+        ...(androidUsable?.streaming_data?.adaptive_formats || []).map((f: any) => ({ f, player: androidYt?.session?.player })),
+        ...(tvUsable?.streaming_data?.adaptive_formats || []).map((f: any) => ({ f, player: tvYt?.session?.player })),
+        ...(iosUsable?.streaming_data?.adaptive_formats || []).map((f: any) => ({ f, player: iosYt?.session?.player })),
       ];
 
-      for (const { f, player } of adaptiveVideo) {
-        const directUrl = await decipherFormatUrl(f, player);
-        if (directUrl) {
-          const height = f.height || (f.quality_label ? parseInt(f.quality_label, 10) : 0);
-          const label = f.quality_label || (height ? `${height}p` : "HD Video");
-          if (!seenLabels.has(label) && (height >= 720 || formats.length === 0)) {
-            seenLabels.add(label);
-            formats.push({
-              id: `yt-hd-${f.itag || label}`,
-              kind: "video",
-              label: `${label} (Video only · No audio)`,
-              sizeBytes:
-                Number(f.content_length) || Math.round((durationSec / 60) * 20 * 1024 * 1024),
-              ext: "mp4",
-              directUrl,
-            });
-          }
-        }
-      }
+      const [progRaw, adapRaw] = await Promise.all([
+        Promise.all(progPairs.map(({ f, player }) => toRawFormat(f, player))),
+        Promise.all(adapPairs.map(({ f, player }) => toRawFormat(f, player))),
+      ]);
 
-      // Audio formats
-      const adaptiveAudio: Array<{ f: any; player: any }> = [
-        ...(androidUsable?.streaming_data?.adaptive_formats || [])
-          .filter((a: any) => a?.has_audio && !a?.has_video)
-          .map((f: any) => ({ f, player: androidYt?.session?.player })),
-        ...(tvUsable?.streaming_data?.adaptive_formats || [])
-          .filter((a: any) => a?.has_audio && !a?.has_video)
-          .map((f: any) => ({ f, player: tvYt?.session?.player })),
-        ...(iosUsable?.streaming_data?.adaptive_formats || [])
-          .filter((a: any) => a?.has_audio && !a?.has_video)
-          .map((f: any) => ({ f, player: iosYt?.session?.player })),
-      ];
-
-      for (const { f: af, player } of adaptiveAudio) {
-        const directUrl = await decipherFormatUrl(af, player);
-        if (directUrl) {
-          const isHigh = (af.bitrate || 0) > 80000;
-          formats.push({
-            id: `yt-audio-${af.itag}`,
-            kind: "audio",
-            label: isHigh ? "HQ Audio (M4A · 128 kbps)" : "Audio (M4A · 48 kbps)",
-            sizeBytes:
-              Number(af.content_length) || Math.round((durationSec / 60) * 1.5 * 1024 * 1024),
-            ext: "m4a",
-            directUrl,
-          });
-          if (isHigh) break;
-        }
-      }
-
-      if (!formats.some((f) => f.kind === "audio") && formats[0]?.directUrl) {
-        formats.push({
-          id: "yt-audio-prog",
-          kind: "audio",
-          label: "Original Audio (M4A)",
-          sizeBytes: Math.round((durationSec / 60) * 1.5 * 1024 * 1024),
-          ext: "m4a",
-          directUrl: formats[0].directUrl,
-        });
-      }
+      const formats: YouTubeFormat[] = buildYouTubeFormatList({
+        progList: progRaw.filter((x): x is RawYouTubeFormat => x !== null),
+        allAdaptive: adapRaw.filter((x): x is RawYouTubeFormat => x !== null),
+        durationSec,
+      });
 
       if (formats.some((f) => f.directUrl)) {
         return {
