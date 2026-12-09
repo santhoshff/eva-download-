@@ -15,6 +15,7 @@ import {
   type MediaPhoto,
 } from "@/lib/media";
 import { SubtitlePanel } from "./SubtitlePanel";
+import { saveBlob } from "@/lib/saveFile";
 
 type Stage =
   | { kind: "ready" }
@@ -42,36 +43,6 @@ function safeFileName(title: string, ext: string) {
       .trim()
       .slice(0, 80) || "eva-download";
   return `${base}.${ext}`;
-}
-
-async function saveBlob(blob: Blob, fileName: string) {
-  const w = window as Window & {
-    showSaveFilePicker?: (o: { suggestedName: string }) => Promise<{
-      createWritable: () => Promise<{
-        write: (b: Blob) => Promise<void>;
-        close: () => Promise<void>;
-      }>;
-    }>;
-  };
-  if (w.showSaveFilePicker) {
-    try {
-      const handle = await w.showSaveFilePicker({ suggestedName: fileName });
-      const writable = await handle.createWritable();
-      await writable.write(blob);
-      await writable.close();
-      return;
-    } catch (e) {
-      if ((e as Error).name === "AbortError") throw e;
-    }
-  }
-  const href = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = href;
-  a.download = fileName;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(href), 10_000);
 }
 
 export function DownloadSheet({ url, onClose }: Props) {

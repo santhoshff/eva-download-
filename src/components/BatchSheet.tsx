@@ -4,6 +4,7 @@ import { getMediaInfo } from "@/lib/extractor.functions";
 import { addToLibrary, findSavedByUrl } from "@/lib/library";
 import { extractLinks, type FoundLink } from "@/lib/maglev/linkBatch";
 import { PLATFORM_LABEL, detectPlatform } from "@/lib/media";
+import { saveBlob } from "@/lib/saveFile";
 
 interface Props {
   initialText: string;
@@ -22,15 +23,8 @@ function safeFileName(title: string, ext: string) {
   return `${base}.${ext}`;
 }
 
-function triggerBlobDownload(blob: Blob, fileName: string) {
-  const href = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = href;
-  a.download = fileName;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(href), 10_000);
+async function triggerBlobDownload(blob: Blob, fileName: string) {
+  await saveBlob(blob, fileName);
 }
 
 export function BatchSheet({ initialText, onClose, onOpenSingle }: Props) {

@@ -6,6 +6,7 @@ import {
   type SubtitleSearchItem,
 } from "@/lib/subtitle.functions";
 import { readPrefs } from "@/lib/library";
+import { saveBlob } from "@/lib/saveFile";
 
 interface Props {
   defaultTitle: string;
@@ -32,16 +33,9 @@ const GROUP_LABEL: Record<SubtitleSearchItem["group"], string> = {
   maybe: "Other results",
 };
 
-function saveTextFile(text: string, fileName: string) {
+async function saveTextFile(text: string, fileName: string) {
   const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
-  const href = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = href;
-  a.download = fileName;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(href), 10_000);
+  await saveBlob(blob, fileName);
 }
 
 export function SubtitlePanel({ defaultTitle }: Props) {

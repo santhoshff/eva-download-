@@ -1,0 +1,120 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      app_url:
+        description: "Deployed Eva Download URL wrapped by the Android APK"
+        required: false
+        default: "https://eva-download-delta.vercel.app"
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build Eva Download APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Resolve app URL
+        id: config
+        run: |
+          URL="${{ inputs.app_url }}"
+          if [ -z "$URL" ]; then
+            URL="${{ vars.EVA_APP_URL }}"
+          fi
+          if [ -z "$URL" ]; then
+            URL="https://eva-download-delta.vercel.app"
+          fi
+          echo "app_url=$URL" >> "$GITHUB_OUTPUT"
+          echo "Using Eva Download URL: $URL"
+
+      - name: Create Capacitor Android wrapper
+        run: |
+          mkdir -p apkbuild/www
+          cd apkbuild
+          npm init -y
+          npm install --no-audit --no-fund @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+          cat > www/index.html <<'HTML'
+          <!doctype html>
+          <html>
+            <head>
+              <meta charset="utf-8" />
+              <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+              <title>Eva Download</title>
+              <style>
+                body { margin: 0; font-family: system-ui, sans-serif; background: #f4f1ea; color: #1d1c19; display: grid; place-items: center; min-height: 100vh; }
+                p { font-size: 14px; opacity: 0.7; }
+              </style>
+            </head>
+            <body><p>Connecting to Eva Download…</p></body>
+          </html>
+          HTML
+          cat > capacitor.config.json <<EOF
+          {
+            "appId": "com.eva.download",
+            "appName": "Eva Download",
+            "webDir": "www",
+            "server": {
+              "url": "${{ steps.config.outputs.app_url }}",
+              "cleartext": true
+            },
+            "android": {
+              "allowMixedContent": true
+            }
+          }
+          EOF
+          npx cap add android
+
+      - name: Configure Share Target, Download Bridge, and App Icons
+        run: python3 android-wrapper/configure-android.py "${{ steps.config.outputs.app_url }}"
+
+      - name: Build Android APK
+        working-directory: apkbuild/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Prepare APK output
+        run: |
+          cp apkbuild/android/app/build/outputs/apk/debug/app-debug.apk Eva-Download.apk
+          sha256sum Eva-Download.apk > Eva-Download.apk.sha256
+          ls -lh Eva-Download.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Eva-Download-APK
+          path: |
+            Eva-Download.apk
+            Eva-Download.apk.sha256
+          retention-days: 30
+
+      - name: Attach APK to GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            Eva-Download.apk
+            Eva-Download.apk.sha256
