@@ -69,8 +69,16 @@ def main() -> None:
     # 3. Generate Android launcher icons from public/icons/icon-512.png
     icon_src = root / "public" / "icons" / "icon-512.png"
     if icon_src.is_file():
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", "pillow"])
-        from PIL import Image
+        try:
+            from PIL import Image
+        except ImportError:
+            try:
+                subprocess.check_call(
+                    [sys.executable, "-m", "pip", "install", "--quiet", "--break-system-packages", "pillow"]
+                )
+            except subprocess.CalledProcessError:
+                subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", "pillow"])
+            from PIL import Image
 
         img = Image.open(icon_src).convert("RGBA")
         res_dir = android_dir / "app" / "src" / "main" / "res"
