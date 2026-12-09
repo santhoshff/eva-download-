@@ -5,9 +5,8 @@
 @custom-variant dark (&:is(.dark *));
 
 /*
- * Eva Download design system — "Playful editorial sheet".
- * Paper base, ink type, one confident orange accent.
- * Archivo Black (display) / Space Grotesk (body) / Space Mono (meta).
+ * Eva Download + Maglev design system —
+ * Editorial Paper (default) + Maglev OLED & Dim themes, with selectable accents.
  */
 
 @theme {
@@ -47,6 +46,7 @@
   --color-paper: var(--paper);
   --color-ink: var(--ink);
   --color-accent: var(--accent);
+  --color-on-accent: var(--on-accent);
   --color-line: var(--line);
 
   --color-background: var(--background);
@@ -76,6 +76,7 @@
   --paper: oklch(0.956 0.011 90);
   --ink: oklch(0.175 0.012 80);
   --accent: oklch(0.7 0.21 40);
+  --on-accent: oklch(0.175 0.012 80);
   --line: oklch(0.175 0.012 80);
 
   --background: var(--paper);
@@ -85,17 +86,75 @@
   --popover: oklch(0.985 0.006 90);
   --popover-foreground: var(--ink);
   --primary: var(--accent);
-  --primary-foreground: var(--ink);
+  --primary-foreground: var(--on-accent);
   --secondary: oklch(0.92 0.012 90);
   --secondary-foreground: var(--ink);
   --muted: oklch(0.92 0.012 90);
   --muted-foreground: oklch(0.5 0.01 80);
-  --accent-foreground: var(--ink);
+  --accent-foreground: var(--on-accent);
   --destructive: oklch(0.55 0.2 27);
   --destructive-foreground: var(--paper);
   --border: oklch(0.175 0.012 80 / 15%);
   --input: oklch(0.175 0.012 80 / 20%);
   --ring: var(--accent);
+}
+
+/* Maglev OLED Dark Theme */
+:root[data-theme="oled"] {
+  --paper: #05070a;
+  --ink: #f3f4f6;
+  --line: #9ca3af;
+  --background: #05070a;
+  --foreground: #f3f4f6;
+  --card: #0d1117;
+  --card-foreground: #f3f4f6;
+  --popover: #0d1117;
+  --popover-foreground: #f3f4f6;
+  --secondary: #161b22;
+  --secondary-foreground: #f3f4f6;
+  --muted: #161b22;
+  --muted-foreground: #9ca3af;
+  --destructive: #ff4d79;
+  --destructive-foreground: #05070a;
+  --border: rgba(243, 244, 246, 0.14);
+  --input: rgba(243, 244, 246, 0.22);
+}
+
+/* Maglev Dim Theme */
+:root[data-theme="dim"] {
+  --paper: #0f141d;
+  --ink: #eef2f7;
+  --line: #94a3b8;
+  --background: #0f141d;
+  --foreground: #eef2f7;
+  --card: #161d29;
+  --card-foreground: #eef2f7;
+  --popover: #161d29;
+  --popover-foreground: #eef2f7;
+  --secondary: #1e2736;
+  --secondary-foreground: #eef2f7;
+  --muted: #1e2736;
+  --muted-foreground: #94a3b8;
+  --destructive: #ff4d79;
+  --destructive-foreground: #0f141d;
+  --border: rgba(238, 242, 247, 0.14);
+  --input: rgba(238, 242, 247, 0.22);
+}
+
+/* Maglev Accents */
+:root[data-accent="lime"] {
+  --accent: #ccff00;
+  --on-accent: #05070a;
+}
+
+:root[data-accent="cyan"] {
+  --accent: #00e5ff;
+  --on-accent: #05070a;
+}
+
+:root[data-accent="violet"] {
+  --accent: #a855f7;
+  --on-accent: #ffffff;
 }
 
 @layer base {
@@ -104,7 +163,7 @@
   }
 
   html {
-    background-color: var(--color-ink);
+    background-color: var(--color-paper);
   }
 
   body {
@@ -121,7 +180,7 @@
   font-size: 10px;
   text-transform: uppercase;
   letter-spacing: 0.18em;
-  color: color-mix(in oklab, var(--color-ink) 45%, transparent);
+  color: color-mix(in oklab, var(--color-ink) 50%, transparent);
 }
 
 @utility platform-badge {

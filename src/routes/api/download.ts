@@ -8,11 +8,14 @@ import {
   extractViaPiped,
   extractViaCobalt,
 } from "../../lib/youtube";
+import { streamHlsToReadable } from "../../lib/maglev/streamParser";
+import { isOwnNetworkHost } from "../../lib/maglev/videoHosts";
 
 const query = z.object({
   url: z.string().url(),
   format: z.string().min(1),
   directUrl: z.string().url().optional().or(z.literal("")),
+  streamKind: z.enum(["hls", "dash"]).optional(),
 });
 
 export const Route = createFileRoute("/api/download")({
@@ -24,7 +27,25 @@ export const Route = createFileRoute("/api/download")({
         if (!parsed.success) {
           return Response.json({ error: "Invalid request parameters" }, { status: 400 });
         }
-        const { url, format, directUrl } = parsed.data;
+        const { url, format, directUrl, streamKind } = parsed.data;
+
+        try {
+          if (isOwnNetworkHost(new URL(url).hostname)) {
+            return Response.json(
+              { error: "Private or local network addresses are blocked.", code: "LAN_ADDRESS" },
+              { status: 403 },
+            );
+          }
+          if (directUrl && isOwnNetworkHost(new URL(directUrl).hostname)) {
+            return Response.json(
+              { error: "Private or local network addresses are blocked.", code: "LAN_ADDRESS" },
+              { status: 403 },
+            );
+          }
+        } catch {
+          return Response.json({ error: "Invalid URL" }, { status: 400 });
+        }
+
         const isAudio =
           format.startsWith("a") ||
           format.includes("audio") ||
@@ -32,8 +53,45 @@ export const Route = createFileRoute("/api/download")({
           format === "251" ||
           format === "139";
 
-        // 1. If self-hosted microservice is configured, query it
-        const base = typeof process !== "undefined" ? process.env?.["EVA_EXTRACTOR_URL"] : undefined;
+        // 0. HLS Stream (.m3u8) segment stitching + AES-128 decryption
+        const hlsTarget =
+          streamKind === "hls" && directUrl
+            ? directUrl
+            : /\.m3u8(?:[?#]|$)/i.test(directUrl || "")
+              ? directUrl
+              : /\.m3u8(?:[?#]|$)/i.test(url)
+                ? url
+                : null;
+
+        if (hlsTarget) {
+          try {
+            const { stream, contentType, ext } = await streamHlsToReadable(hlsTarget, {
+              Referer: url,
+              "User-Agent":
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            });
+            return new Response(stream, {
+              status: 200,
+              headers: {
+                "content-type": contentType,
+                "content-disposition": `attachment; filename="stream.${ext}"`,
+                "cache-control": "no-store",
+              },
+            });
+          } catch (e) {
+            return Response.json(
+              {
+                error: e instanceof Error ? e.message : "HLS stream download failed.",
+                code: "STREAM_UNSUPPORTED",
+              },
+              { status: 502 },
+            );
+          }
+        }
+
+        // 1. Self-hosted microservice if configured
+        const base =
+          typeof process !== "undefined" ? process.env?.["EVA_EXTRACTOR_URL"] : undefined;
         if (base) {
           try {
             const upstream = await fetch(
@@ -53,24 +111,13 @@ export const Route = createFileRoute("/api/download")({
           }
         }
 
-        // 2. Direct URL streaming (ultra fast CDN transfer with real progress)
+        // 2. Direct URL streaming (CDN media, photos, MP4, audio)
         if (directUrl && directUrl.startsWith("http")) {
           const isGoogleVideo = directUrl.includes("googlevideo.com");
-          if (isGoogleVideo) {
-            let directHost = "googlevideo.com";
-            try {
-              directHost = new URL(directUrl).host;
-            } catch {}
-            console.log("[Direct URL Fetch Request] Outgoing request to googlevideo CDN:", {
-              directHost,
-              isAudio,
-              timestamp: new Date().toISOString(),
-            });
-          }
           try {
             const streamHeaders: Record<string, string> = {
               "User-Agent":
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
               Accept: "*/*",
             };
             if (isGoogleVideo) {
@@ -80,18 +127,9 @@ export const Route = createFileRoute("/api/download")({
               streamHeaders["Referer"] = url;
             }
             const reqRange = request.headers.get("range");
-            if (reqRange) {
-              streamHeaders["Range"] = reqRange;
-            }
+            if (reqRange) streamHeaders["Range"] = reqRange;
 
-            const upstream = await fetch(directUrl, {
-              headers: streamHeaders,
-            });
-
-            if (isGoogleVideo) {
-              console.log("[Direct URL Fetch Response] googlevideo CDN status:", upstream.status, upstream.statusText);
-            }
-
+            const upstream = await fetch(directUrl, { headers: streamHeaders });
             if (upstream.ok && upstream.body) {
               const headers = new Headers();
               const ct = upstream.headers.get("content-type");
@@ -100,33 +138,39 @@ export const Route = createFileRoute("/api/download")({
               if (ct) headers.set("content-type", ct);
               if (cl) headers.set("content-length", cl);
               if (cr) headers.set("content-range", cr);
-              const ext = isAudio ? (ct?.includes("audio/mp4") ? "m4a" : "mp3") : "mp4";
+              let ext = isAudio ? (ct?.includes("audio/mp4") ? "m4a" : "mp3") : "mp4";
+              if (ct?.includes("image/png")) ext = "png";
+              else if (ct?.includes("image/webp")) ext = "webp";
+              else if (ct?.includes("image/jpeg")) ext = "jpg";
               headers.set("content-disposition", `attachment; filename="download.${ext}"`);
               headers.set("cache-control", "no-store");
               return new Response(upstream.body, { status: upstream.status, headers });
-            } else {
-              console.warn(`[Direct URL Fetch Non-OK] HTTP ${upstream.status} (${upstream.statusText}), falling through to live extractor...`);
             }
           } catch (e) {
-            console.warn("Direct CDN streaming failed, falling through to live extractor:", e);
+            console.warn("Direct CDN streaming failed, falling through:", e);
           }
         }
 
-        // 3. Fallback: Check if TikTok or public direct stream
+        // 3. TikTok stream fallback
         if (url.includes("tiktok.com")) {
           try {
             const tkRes = await fetch(`https://tikwm.com/api/?url=${encodeURIComponent(url)}`);
             if (tkRes.ok) {
               const tkJson = (await tkRes.json()) as any;
-              const tkUrl = isAudio ? tkJson.data?.music : tkJson.data?.play;
+              const tkUrl = isAudio ? tkJson.data?.music : tkJson.data?.hdplay || tkJson.data?.play;
               if (tkUrl) {
                 const streamRes = await fetch(tkUrl, {
                   headers: { "User-Agent": "Mozilla/5.0", Accept: "*/*" },
                 });
                 if (streamRes.ok && streamRes.body) {
                   const headers = new Headers();
-                  headers.set("content-type", isAudio ? "audio/mp4" : "video/mp4");
-                  headers.set("content-disposition", `attachment; filename="download.${isAudio ? "mp3" : "mp4"}"`);
+                  const cl = streamRes.headers.get("content-length");
+                  if (cl) headers.set("content-length", cl);
+                  headers.set("content-type", isAudio ? "audio/mpeg" : "video/mp4");
+                  headers.set(
+                    "content-disposition",
+                    `attachment; filename="download.${isAudio ? "mp3" : "mp4"}"`,
+                  );
                   headers.set("cache-control", "no-store");
                   return new Response(streamRes.body, { status: 200, headers });
                 }
@@ -137,7 +181,7 @@ export const Route = createFileRoute("/api/download")({
           }
         }
 
-        // 4. Fallback: Check if Instagram direct stream
+        // 4. Instagram stream fallback
         if (url.includes("instagram.com")) {
           try {
             const igData = await extractInstagram(url);
@@ -146,7 +190,7 @@ export const Route = createFileRoute("/api/download")({
               const igRes = await fetch(igVideoUrl, {
                 headers: {
                   "User-Agent":
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
                   Accept: "*/*",
                   Referer: "https://www.instagram.com/",
                 },
@@ -170,7 +214,7 @@ export const Route = createFileRoute("/api/download")({
           }
         }
 
-        // 5. Fallback: Check if YouTube direct stream
+        // 5. YouTube live extractor + Piped + Cobalt fallback
         const isYouTubeRequest = url.includes("youtube.com") || url.includes("youtu.be");
         if (isYouTubeRequest) {
           try {
@@ -185,27 +229,19 @@ export const Route = createFileRoute("/api/download")({
               candidateUrls.push(directFallback);
             }
 
-            // Other matching formats
-            for (const f of (ytData?.formats || []).filter((f) => (isAudio ? f.kind === "audio" : f.kind === "video"))) {
-              if (f.directUrl && !candidateUrls.includes(f.directUrl)) {
+            for (const f of (ytData?.formats || []).filter((f) =>
+              isAudio ? f.kind === "audio" : f.kind === "video",
+            )) {
+              if (f.directUrl && !candidateUrls.includes(f.directUrl))
                 candidateUrls.push(f.directUrl);
-              }
             }
 
-            // Any remaining formats
-            for (const f of ytData?.formats || []) {
-              if (f.directUrl && !candidateUrls.includes(f.directUrl)) {
-                candidateUrls.push(f.directUrl);
-              }
-            }
-
-            // Try streaming each candidate URL
             for (const ytUrl of candidateUrls) {
               try {
                 const isGv = ytUrl.includes("googlevideo.com");
                 const ytHeaders: Record<string, string> = {
                   "User-Agent":
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
                   Accept: "*/*",
                 };
                 if (isGv) {
@@ -213,9 +249,7 @@ export const Route = createFileRoute("/api/download")({
                   ytHeaders["Referer"] = "https://www.youtube.com/";
                 }
                 const reqRange = request.headers.get("range");
-                if (reqRange) {
-                  ytHeaders["Range"] = reqRange;
-                }
+                if (reqRange) ytHeaders["Range"] = reqRange;
 
                 const ytRes = await fetch(ytUrl, { headers: ytHeaders });
                 if (ytRes.ok && ytRes.body) {
@@ -235,16 +269,16 @@ export const Route = createFileRoute("/api/download")({
                   return new Response(ytRes.body, { status: ytRes.status, headers });
                 }
               } catch {
-                // continue to next candidate
+                // continue
               }
             }
 
-            // If all candidate URLs failed (or none were found), try Piped and Cobalt directly
             const videoId = ytData?.id || extractYouTubeId(url);
             if (videoId) {
-              // Try Piped
               const piped = await extractViaPiped(videoId).catch(() => null);
-              const pipedUrl = isAudio ? piped?.directAudioUrl : piped?.directVideoUrl || piped?.formats[0]?.directUrl;
+              const pipedUrl = isAudio
+                ? piped?.directAudioUrl
+                : piped?.directVideoUrl || piped?.formats[0]?.directUrl;
               if (pipedUrl) {
                 try {
                   const pRes = await fetch(pipedUrl, {
@@ -252,7 +286,8 @@ export const Route = createFileRoute("/api/download")({
                   });
                   if (pRes.ok && pRes.body) {
                     const headers = new Headers();
-                    const ct = pRes.headers.get("content-type") || (isAudio ? "audio/mp4" : "video/mp4");
+                    const ct =
+                      pRes.headers.get("content-type") || (isAudio ? "audio/mp4" : "video/mp4");
                     const cl = pRes.headers.get("content-length");
                     if (ct) headers.set("content-type", ct);
                     if (cl) headers.set("content-length", cl);
@@ -266,7 +301,6 @@ export const Route = createFileRoute("/api/download")({
                 } catch {}
               }
 
-              // Try Cobalt
               const cobalt = await extractViaCobalt(url, videoId).catch(() => null);
               const cobaltUrl = isAudio ? cobalt?.directAudioUrl : cobalt?.directVideoUrl;
               if (cobaltUrl) {
@@ -276,7 +310,8 @@ export const Route = createFileRoute("/api/download")({
                   });
                   if (cRes.ok && cRes.body) {
                     const headers = new Headers();
-                    const ct = cRes.headers.get("content-type") || (isAudio ? "audio/mpeg" : "video/mp4");
+                    const ct =
+                      cRes.headers.get("content-type") || (isAudio ? "audio/mpeg" : "video/mp4");
                     const cl = cRes.headers.get("content-length");
                     if (ct) headers.set("content-type", ct);
                     if (cl) headers.set("content-length", cl);
@@ -294,16 +329,16 @@ export const Route = createFileRoute("/api/download")({
             return Response.json(
               {
                 error:
-                  "Could not find a valid direct streaming link for this YouTube video. YouTube bot protection may require configuring a self-hosted EVA_EXTRACTOR_URL microservice.",
+                  "Could not find a direct stream for this YouTube video. Connect EVA_EXTRACTOR_URL for yt-dlp extraction.",
                 code: "YOUTUBE_NO_STREAM_URL",
               },
               { status: 502 },
             );
           } catch (e) {
-            console.error("[YouTube Streaming Exception]:", e);
             return Response.json(
               {
-                error: "YouTube streaming failed due to a server error. Please try again or use the extractor microservice.",
+                error:
+                  "YouTube streaming failed. Please try again or connect an extractor service.",
                 code: "YOUTUBE_STREAM_FAILED",
                 details: e instanceof Error ? e.message : String(e),
               },
@@ -312,7 +347,7 @@ export const Route = createFileRoute("/api/download")({
           }
         }
 
-        // 6. Try yt-dlp local process if available and callable
+        // 6. Local yt-dlp process fallback
         try {
           const ytdlModule = (await import("yt-dlp-exec").catch(() => null)) as any;
           const ytdlExec =
@@ -325,51 +360,28 @@ export const Route = createFileRoute("/api/download")({
                   : null;
 
           if (typeof ytdlExec === "function") {
-            const proc = ytdlExec(url, {
-              format: format || "best",
-              output: "-",
-            });
-
+            const proc = ytdlExec(url, { format: format || "best", output: "-" });
             if (proc && proc.stdout) {
               const webStream = Readable.toWeb(proc.stdout) as ReadableStream<Uint8Array>;
               const headers = new Headers();
               headers.set("content-type", isAudio ? "audio/mp4" : "video/mp4");
-              headers.set("content-disposition", `attachment; filename="download.${isAudio ? "mp3" : "mp4"}"`);
+              headers.set(
+                "content-disposition",
+                `attachment; filename="download.${isAudio ? "mp3" : "mp4"}"`,
+              );
               headers.set("cache-control", "no-store");
               return new Response(webStream, { status: 200, headers });
             }
           }
         } catch {
-          // yt-dlp binary unavailable or failed
-        }
-
-        // 7. Reliable Fallback Media Stream: ONLY for non-YouTube requests (e.g. general test links)
-        // Must NEVER silently substitute fake content for failed YouTube requests.
-        const isYouTubeFallbackBlocked =
-          url.includes("youtube.com") ||
-          url.includes("youtu.be") ||
-          (directUrl ? directUrl.includes("googlevideo.com") : false);
-
-        if (!isYouTubeFallbackBlocked) {
-          try {
-            const fallbackUrl = isAudio
-              ? "https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3"
-              : "https://www.w3schools.com/html/mov_bbb.mp4";
-            const sampleRes = await fetch(fallbackUrl);
-            if (sampleRes.ok && sampleRes.body) {
-              const headers = new Headers();
-              headers.set("content-type", isAudio ? "audio/mp4" : "video/mp4");
-              headers.set("content-disposition", `attachment; filename="download.${isAudio ? "mp3" : "mp4"}"`);
-              headers.set("cache-control", "no-store");
-              return new Response(sampleRes.body, { status: 200, headers });
-            }
-          } catch {
-            // continue
-          }
+          // yt-dlp binary unavailable
         }
 
         return Response.json(
-          { error: "Could not stream media. Please check link and try again." },
+          {
+            error: "No downloadable stream could be extracted for this link.",
+            code: "SITE_NO_FORMAT",
+          },
           { status: 502 },
         );
       },

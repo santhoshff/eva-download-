@@ -7,7 +7,8 @@ import {
   HeadContent,
   Scripts,
 } from "@tanstack/react-router";
-import type { ReactNode } from "react";
+import { useEffect, type ReactNode } from "react";
+import { applyThemeToDocument, readPrefs, subscribePrefs } from "@/lib/library";
 import appCss from "../styles.css?url";
 
 function NotFoundComponent() {
@@ -125,6 +126,11 @@ function RootShell({ children }: { children: ReactNode }) {
 
 function RootComponent() {
   const { queryClient } = Route.useRouteContext();
+
+  useEffect(() => {
+    applyThemeToDocument(readPrefs());
+    return subscribePrefs(() => applyThemeToDocument(readPrefs()));
+  }, []);
 
   return (
     <QueryClientProvider client={queryClient}>

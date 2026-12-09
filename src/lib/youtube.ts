@@ -176,7 +176,9 @@ export function extractYouTubeId(url: string): string | null {
       return parsed.searchParams.get("v");
     }
   } catch {}
-  const match = url.match(/(?:youtu\.be\/|watch\?v=|shorts\/|embed\/|live\/)([a-zA-Z0-9_-]{6,12})/i);
+  const match = url.match(
+    /(?:youtu\.be\/|watch\?v=|shorts\/|embed\/|live\/)([a-zA-Z0-9_-]{6,12})/i,
+  );
   return match && match[1] ? match[1] : null;
 }
 
@@ -339,7 +341,9 @@ export async function extractViaInvidious(videoId: string): Promise<YouTubeMedia
         });
       }
 
-      const adaptiveFormats: any[] = Array.isArray(data.adaptiveFormats) ? data.adaptiveFormats : [];
+      const adaptiveFormats: any[] = Array.isArray(data.adaptiveFormats)
+        ? data.adaptiveFormats
+        : [];
       for (const af of adaptiveFormats.filter((a: any) => a.type?.includes("audio") && a.url)) {
         const label = "HQ Audio (M4A)";
         if (!seenLabels.has("audio")) {
@@ -480,7 +484,9 @@ async function extractViaLocalYtDlp(url: string, videoId: string): Promise<YouTu
           const seen = new Set<string>();
 
           // Progressive formats first
-          for (const f of rawFormats.filter((f) => f.vcodec && f.vcodec !== "none" && f.acodec && f.acodec !== "none" && f.url)) {
+          for (const f of rawFormats.filter(
+            (f) => f.vcodec && f.vcodec !== "none" && f.acodec && f.acodec !== "none" && f.url,
+          )) {
             const h = f.height || 360;
             const label = `${h}p (MP4 Video)`;
             if (!seen.has(label)) {
@@ -545,13 +551,17 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
   }
 
   // 1. If self-hosted extractor microservice is configured, query it first
-  const selfHostedExtractor = typeof process !== "undefined" ? process.env?.["EVA_EXTRACTOR_URL"] : undefined;
+  const selfHostedExtractor =
+    typeof process !== "undefined" ? process.env?.["EVA_EXTRACTOR_URL"] : undefined;
   if (selfHostedExtractor) {
     try {
-      const res = await fetch(`${selfHostedExtractor.replace(/\/$/, "")}/info?url=${encodeURIComponent(url)}`, {
-        signal: AbortSignal.timeout(6000),
-        headers: { Accept: "application/json" },
-      });
+      const res = await fetch(
+        `${selfHostedExtractor.replace(/\/$/, "")}/info?url=${encodeURIComponent(url)}`,
+        {
+          signal: AbortSignal.timeout(6000),
+          headers: { Accept: "application/json" },
+        },
+      );
       if (res.ok) {
         const info = (await res.json()) as any;
         if (info?.title && Array.isArray(info?.formats)) {
@@ -577,7 +587,10 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
         }
       }
     } catch (e) {
-      console.warn("[YouTube Extraction] Dedicated extractor unreachable, continuing with fallbacks:", e);
+      console.warn(
+        "[YouTube Extraction] Dedicated extractor unreachable, continuing with fallbacks:",
+        e,
+      );
     }
   }
 
@@ -606,8 +619,7 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
 
       const thumbs = basic?.thumbnail || [];
       const thumbnail =
-        thumbs[thumbs.length - 1]?.url ||
-        `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+        thumbs[thumbs.length - 1]?.url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
 
       const formats: YouTubeFormat[] = [];
       const seenLabels = new Set<string>();
@@ -630,7 +642,8 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
               id: `yt-prog-${f.itag || label}`,
               kind: "video",
               label: displayLabel,
-              sizeBytes: Number(f.content_length) || Math.round((durationSec / 60) * 12 * 1024 * 1024),
+              sizeBytes:
+                Number(f.content_length) || Math.round((durationSec / 60) * 12 * 1024 * 1024),
               ext: "mp4",
               directUrl,
             });
@@ -655,7 +668,8 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
               id: `yt-hd-${f.itag || label}`,
               kind: "video",
               label: `${label} (HD Video)`,
-              sizeBytes: Number(f.content_length) || Math.round((durationSec / 60) * 20 * 1024 * 1024),
+              sizeBytes:
+                Number(f.content_length) || Math.round((durationSec / 60) * 20 * 1024 * 1024),
               ext: "mp4",
               directUrl,
             });
@@ -678,7 +692,8 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
             id: `yt-audio-${af.itag}`,
             kind: "audio",
             label: isHigh ? "HQ Audio (M4A · 128 kbps)" : "Audio (M4A · 48 kbps)",
-            sizeBytes: Number(af.content_length) || Math.round((durationSec / 60) * 1.5 * 1024 * 1024),
+            sizeBytes:
+              Number(af.content_length) || Math.round((durationSec / 60) * 1.5 * 1024 * 1024),
             ext: "m4a",
             directUrl,
           });
@@ -700,7 +715,9 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
       }
 
       if (formats.some((f) => f.directUrl)) {
-        console.log(`[YouTube Extraction] Innertube multi-client succeeded: ${formats.length} formats for ${videoId}`);
+        console.log(
+          `[YouTube Extraction] Innertube multi-client succeeded: ${formats.length} formats for ${videoId}`,
+        );
         return {
           id: videoId,
           title,
@@ -764,7 +781,9 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
   // 7. Last resort: YouTube oEmbed metadata
   try {
     console.log(`[YouTube Extraction] Trying oEmbed fallback for metadata (${videoId})...`);
-    const res = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`);
+    const res = await fetch(
+      `https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`,
+    );
     if (res.ok) {
       const oembed = (await res.json()) as any;
       return {
@@ -774,8 +793,20 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
         thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
         durationSec: 180,
         formats: [
-          { id: "yt-360p", kind: "video", label: "360p (MP4 Video)", sizeBytes: 15 * 1024 * 1024, ext: "mp4" },
-          { id: "yt-audio", kind: "audio", label: "Original Audio (M4A)", sizeBytes: 3 * 1024 * 1024, ext: "m4a" },
+          {
+            id: "yt-360p",
+            kind: "video",
+            label: "360p (MP4 Video)",
+            sizeBytes: 15 * 1024 * 1024,
+            ext: "mp4",
+          },
+          {
+            id: "yt-audio",
+            kind: "audio",
+            label: "Original Audio (M4A)",
+            sizeBytes: 3 * 1024 * 1024,
+            ext: "m4a",
+          },
         ],
       };
     }
@@ -785,4 +816,3 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
 
   return null;
 }
-

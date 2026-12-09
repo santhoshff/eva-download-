@@ -85,10 +85,55 @@ app.get("/info", (req, res) => {
           filesize: f.filesize || f.filesize_approx,
           vcodec: f.vcodec,
           acodec: f.acodec,
+          abr: f.abr,
+          tbr: f.tbr,
+          dynamicRange: f.dynamic_range,
+          language: f.language,
+          directUrl: f.url,
         })),
       });
     } catch (parseErr) {
       res.status(500).json({ error: "Failed to parse metadata", details: parseErr.message });
+    }
+  });
+});
+
+/**
+ * Playlist metadata endpoint (Maglev flat-playlist contract)
+ * GET /playlist?url=<playlist_url>
+ */
+app.get("/playlist", (req, res) => {
+  const { url } = req.query;
+  if (!url || typeof url !== "string") {
+    return res.status(400).json({ error: "Query parameter 'url' is required" });
+  }
+
+  const args = ["-J", "--flat-playlist", "--no-warnings", "--playlist-end", "100", url];
+  execFile("yt-dlp", args, { maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
+    if (err) {
+      return res.status(502).json({
+        error: "Failed to read playlist",
+        details: stderr || err.message,
+      });
+    }
+    try {
+      const info = JSON.parse(stdout);
+      res.json({
+        id: info.id,
+        title: info.title,
+        total: info.playlist_count || (info.entries ? info.entries.length : 0),
+        entries: (info.entries || []).map((e) => ({
+          id: e.id,
+          title: e.title,
+          url: e.url || e.webpage_url || `https://www.youtube.com/watch?v=${e.id}`,
+          durationSec: e.duration ? Math.round(e.duration) : undefined,
+          thumbnail: e.thumbnails?.[0]?.url,
+        })),
+      });
+    } catch (parseErr) {
+      res
+        .status(500)
+        .json({ error: "Failed to parse playlist metadata", details: parseErr.message });
     }
   });
 });
@@ -214,6 +259,8 @@ app.get("/download", (req, res) => {
 const server = http.createServer(app);
 server.listen(PORT, HOST, () => {
   console.log(`Eva Extractor Microservice running on http://${HOST}:${PORT}`);
-  console.log(`Contract endpoint ready: GET http://${HOST}:${PORT}/download?url=<url>&format=<format>`);
+  console.log(
+    `Contract endpoint ready: GET http://${HOST}:${PORT}/download?url=<url>&format=<format>`,
+  );
   console.log(`Health endpoint: GET http://${HOST}:${PORT}/health`);
 });

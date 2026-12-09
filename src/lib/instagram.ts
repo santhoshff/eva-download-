@@ -16,10 +16,7 @@ export function extractShortcode(url: string): string | null {
 }
 
 function extractLsdToken(webpage: string): string | null {
-  const patterns = [
-    /\["LSD",\[\],\{"token":"([^"]+)"/,
-    /"LSD",\[\],\{"token":"([^"]+)"/,
-  ];
+  const patterns = [/\["LSD",\[\],\{"token":"([^"]+)"/, /"LSD",\[\],\{"token":"([^"]+)"/];
   for (const p of patterns) {
     const m = webpage.match(p);
     if (m?.[1]) return m[1];
@@ -34,6 +31,15 @@ function extractLsdToken(webpage: string): string | null {
   return null;
 }
 
+export interface InstagramPhoto {
+  id: string;
+  url: string;
+  preview?: string | undefined;
+  width?: number | undefined;
+  height?: number | undefined;
+  position: number;
+}
+
 export interface InstagramMedia {
   id: string;
   title: string;
@@ -45,6 +51,7 @@ export interface InstagramMedia {
     width?: number;
     height?: number;
   }>;
+  photos?: InstagramPhoto[] | undefined;
   duration?: number | undefined;
 }
 
@@ -171,11 +178,49 @@ export async function extractInstagram(url: string): Promise<InstagramMedia | nu
               }))
             : [];
 
+        const photos: InstagramPhoto[] = [];
+        const carousel: any[] = Array.isArray(media.carousel_media) ? media.carousel_media : [];
+        if (carousel.length > 0) {
+          carousel.forEach((item: any, idx: number) => {
+            if (
+              Array.isArray(item?.video_versions) &&
+              item.video_versions[0]?.url &&
+              videoVersions.length === 0
+            ) {
+              for (const v of item.video_versions) {
+                videoVersions.push({ url: v.url, width: v.width, height: v.height });
+              }
+            } else {
+              const cand = item?.image_versions2?.candidates?.[0];
+              if (cand?.url) {
+                photos.push({
+                  id: `ig-photo-${idx + 1}`,
+                  url: cand.url,
+                  preview: item?.image_versions2?.candidates?.[1]?.url || cand.url,
+                  width: cand.width,
+                  height: cand.height,
+                  position: idx + 1,
+                });
+              }
+            }
+          });
+        } else if (videoVersions.length === 0) {
+          const cand = media.image_versions2?.candidates?.[0];
+          const singleUrl = cand?.url || media.display_url;
+          if (singleUrl) {
+            photos.push({
+              id: "ig-photo-1",
+              url: singleUrl,
+              preview: media.image_versions2?.candidates?.[1]?.url || singleUrl,
+              width: cand?.width,
+              height: cand?.height,
+              position: 1,
+            });
+          }
+        }
+
         const imageVersions = media.image_versions2?.candidates || [];
-        const thumbnail =
-          imageVersions[0]?.url ||
-          media.display_url ||
-          "";
+        const thumbnail = imageVersions[0]?.url || media.display_url || photos[0]?.preview || "";
 
         return {
           id: shortcode,
@@ -184,6 +229,7 @@ export async function extractInstagram(url: string): Promise<InstagramMedia | nu
           thumbnail,
           videoUrl: videoVersions[0]?.url,
           videoVersions,
+          photos: photos.length > 0 ? photos : undefined,
           duration: Math.round(Number(media.video_duration) || 30),
         };
       }
@@ -224,16 +270,21 @@ export async function extractInstagram(url: string): Promise<InstagramMedia | nu
       }
 
       if (imgMatch || userMatch || caption) {
+        const thumbUrl = imgMatch && imgMatch[1] ? imgMatch[1].replace(/&amp;/g, "&") : "";
+        const isPostPhoto = !url.includes("/reel") && Boolean(thumbUrl);
         return {
           id: shortcode,
           title: caption
             ? caption.length > 80
               ? `${caption.slice(0, 80).trim()}...`
               : caption
-            : `Instagram Reel (${shortcode})`,
+            : `Instagram ${isPostPhoto ? "Post" : "Reel"} (${shortcode})`,
           uploader: userMatch && userMatch[1] ? `@${userMatch[1].trim()}` : "@instagram",
-          thumbnail: imgMatch && imgMatch[1] ? imgMatch[1].replace(/&amp;/g, "&") : "",
+          thumbnail: thumbUrl,
           videoVersions: [],
+          photos: isPostPhoto
+            ? [{ id: "ig-embed-1", url: thumbUrl, preview: thumbUrl, position: 1 }]
+            : undefined,
         };
       }
     }
