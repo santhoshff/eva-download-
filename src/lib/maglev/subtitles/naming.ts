@@ -49,6 +49,7 @@ export function videoBaseName(videoPathOrName: string, reserveBytes = 0): string
     // keep the raw text
   }
   name = name.replace(/^.*[\\/:]/, "").replace(VIDEO_EXT, "");
+  // eslint-disable-next-line no-control-regex
   const clean = name.replace(/[\u0000-\u001f\u007f\\/:*?"<>|]+/g, "_").trim();
   const trimmed = trimToBytes(clean, Math.max(1, NAME_LIMIT - TEMP_OVERHEAD - reserveBytes)).trim();
   return trimmed || "subtitle";

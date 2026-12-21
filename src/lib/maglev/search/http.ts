@@ -93,6 +93,7 @@ export async function httpText(url: string, opts: HttpOptions): Promise<string> 
   return text;
 }
 
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function parseJson(body: string): any {
   try {
     return JSON.parse(body);

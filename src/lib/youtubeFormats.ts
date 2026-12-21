@@ -50,13 +50,17 @@ export function buildYouTubeFormatList(params: {
       (f): f is RawYouTubeFormat & { url: string } =>
         typeof f?.url === "string" &&
         f.url.startsWith("http") &&
-        String(f?.mimeType || "").toLowerCase().startsWith("audio/"),
+        String(f?.mimeType || "")
+          .toLowerCase()
+          .startsWith("audio/"),
     )
     .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
 
   // Best M4A (AAC) stream for MP4 + Audio muxing
   const aacAudioList = audioCandidates.filter((af) =>
-    String(af.mimeType || "").toLowerCase().includes("audio/mp4"),
+    String(af.mimeType || "")
+      .toLowerCase()
+      .includes("audio/mp4"),
   );
   const bestAacAudio = aacAudioList[0];
 

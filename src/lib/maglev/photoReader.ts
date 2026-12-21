@@ -32,6 +32,7 @@ function extFromUrl(url: string, fallback = "jpg"): string {
   return fallback;
 }
 
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function fetchJson(url: string, headers: Record<string, string> = {}): Promise<any | null> {
   try {
     const res = await fetch(url, {
@@ -68,6 +69,16 @@ export function xSyndicationToken(id: string): string {
   return ((Number(id) / 1e15) * Math.PI).toString(36).replace(/[0.]/g, "");
 }
 
+interface XMediaItem {
+  type?: string;
+  media_url_https?: string;
+  original_info?: { width?: number; height?: number };
+  video_info?: {
+    duration_millis?: number;
+    variants?: Array<{ content_type?: string; url?: string; bitrate?: number }>;
+  };
+}
+
 /**
  * X / Twitter extractor ported from Maglev's PhotoReader.kt (photos + videos + mixed posts).
  */
@@ -81,7 +92,7 @@ export async function extractXPost(url: string): Promise<MediaInfo | null> {
   );
   if (!t || typeof t !== "object") return null;
 
-  const media: any[] = Array.isArray(t.mediaDetails) ? t.mediaDetails : [];
+  const media: XMediaItem[] = Array.isArray(t.mediaDetails) ? (t.mediaDetails as XMediaItem[]) : [];
   const photos: MediaPhoto[] = [];
   const formats: MediaFormat[] = [];
   let durationSec = 0;
@@ -107,11 +118,12 @@ export async function extractXPost(url: string): Promise<MediaInfo | null> {
     } else if (item.video_info) {
       const dur = Math.round(Number(item.video_info.duration_millis || 0) / 1000);
       if (dur > durationSec) durationSec = dur;
-      const variants: any[] = Array.isArray(item.video_info.variants)
-        ? item.video_info.variants
-        : [];
+      const variants = Array.isArray(item.video_info.variants) ? item.video_info.variants : [];
       const mp4s = variants
-        .filter((v) => v?.content_type === "video/mp4" && typeof v.url === "string")
+        .filter(
+          (v): v is { content_type?: string; url: string; bitrate?: number } =>
+            v?.content_type === "video/mp4" && typeof v.url === "string",
+        )
         .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
 
       const seen = new Set<string>();
@@ -394,7 +406,7 @@ export async function extractStreamable(url: string): Promise<MediaInfo | null> 
   const formats: MediaFormat[] = [];
   const files = data.files && typeof data.files === "object" ? Object.entries(data.files) : [];
   for (const [key, raw] of files) {
-    const f = raw as any;
+    const f = raw as { url?: unknown; height?: unknown; size?: unknown };
     if (typeof f?.url !== "string") continue;
     const direct = f.url.startsWith("//") ? `https:${f.url}` : f.url;
     const h = typeof f.height === "number" ? f.height : undefined;
@@ -470,10 +482,13 @@ export async function extractRedditPost(url: string): Promise<MediaInfo | null> 
   }
 
   if (post.is_gallery && post.media_metadata && typeof post.media_metadata === "object") {
-    const items: any[] = Array.isArray(post.gallery_data?.items) ? post.gallery_data.items : [];
+    const items = Array.isArray(post.gallery_data?.items)
+      ? (post.gallery_data.items as Array<{ media_id?: string }>)
+      : [];
     const orderedIds =
       items.length > 0 ? items.map((i) => i.media_id) : Object.keys(post.media_metadata);
     orderedIds.forEach((id, idx) => {
+      if (!id) return;
       const meta = post.media_metadata[id];
       const u = meta?.s?.u;
       if (typeof u === "string") {

@@ -26,18 +26,27 @@ export async function extractYouTubePlaylist(url: string): Promise<MediaInfo | n
   // 1. Try Innertube getPlaylist
   try {
     const yt = await getInnertube();
-    const pl = (await yt.getPlaylist(listId)) as any;
+    const pl = (await yt.getPlaylist(listId)) as unknown as {
+      info?: { title?: unknown; author?: { name?: unknown } };
+      items?: unknown[];
+      videos?: unknown[];
+    };
     if (pl?.info?.title) title = String(pl.info.title);
     if (pl?.info?.author?.name) author = String(pl.info.author.name);
-    const items: any[] = Array.isArray(pl?.items)
-      ? pl.items
-      : Array.isArray(pl?.videos)
-        ? pl.videos
-        : [];
-    for (const item of items) {
+    const items = Array.isArray(pl?.items) ? pl.items : Array.isArray(pl?.videos) ? pl.videos : [];
+    for (const rawItem of items) {
+      const item = rawItem as {
+        id?: unknown;
+        title?: { text?: unknown } | string;
+        duration?: { seconds?: unknown };
+        length_seconds?: unknown;
+        thumbnails?: Array<{ url?: string }>;
+        thumbnail?: Array<{ url?: string }>;
+      };
       const vid = typeof item?.id === "string" ? item.id : "";
       if (!vid) continue;
-      const itemTitle = String(item?.title?.text ?? item?.title ?? "").trim();
+      const rawTitle = typeof item?.title === "object" ? item.title?.text : item?.title;
+      const itemTitle = String(rawTitle ?? "").trim();
       if (!itemTitle || UNAVAILABLE_TITLES.has(itemTitle)) continue;
       const dur =
         typeof item?.duration?.seconds === "number"
@@ -80,10 +89,42 @@ export async function extractYouTubePlaylist(url: string): Promise<MediaInfo | n
         const html = await res.text();
         const m = /var ytInitialData\s*=\s*(\{[\s\S]*?\});<\/script>/i.exec(html);
         if (m?.[1]) {
-          const data = JSON.parse(m[1]) as any;
+          const data = JSON.parse(m[1]) as {
+            metadata?: { playlistMetadataRenderer?: { title?: unknown } };
+            contents?: {
+              twoColumnBrowseResultsRenderer?: {
+                tabs?: Array<{
+                  tabRenderer?: {
+                    content?: {
+                      sectionListRenderer?: {
+                        contents?: Array<{
+                          itemSectionRenderer?: {
+                            contents?: Array<{
+                              playlistVideoListRenderer?: {
+                                contents?: Array<{
+                                  playlistVideoRenderer?: {
+                                    videoId?: unknown;
+                                    title?: {
+                                      runs?: Array<{ text?: string }>;
+                                      simpleText?: string;
+                                    };
+                                    lengthSeconds?: unknown;
+                                  };
+                                }>;
+                              };
+                            }>;
+                          };
+                        }>;
+                      };
+                    };
+                  };
+                }>;
+              };
+            };
+          };
           const meta = data?.metadata?.playlistMetadataRenderer;
           if (typeof meta?.title === "string") title = meta.title;
-          const contents: any[] =
+          const contents =
             data?.contents?.twoColumnBrowseResultsRenderer?.tabs?.[0]?.tabRenderer?.content
               ?.sectionListRenderer?.contents?.[0]?.itemSectionRenderer?.contents?.[0]
               ?.playlistVideoListRenderer?.contents ?? [];

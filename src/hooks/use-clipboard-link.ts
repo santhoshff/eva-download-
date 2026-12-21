@@ -1,10 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { extractUrl } from "@/lib/media";
-import {
-  hasNativeHttp,
-  onNativeClipboardUrl,
-  readNativeClipboard,
-} from "@/lib/androidNative";
+import { hasNativeHttp, onNativeClipboardUrl, readNativeClipboard } from "@/lib/androidNative";
 
 /**
  * Monitors the system clipboard for a supported video/audio link.

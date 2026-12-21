@@ -21,6 +21,7 @@ import { saveBlob } from "@/lib/saveFile";
 import {
   downloadMuxedNatively,
   downloadUrlNatively,
+  extractInstagramOnDevice,
   extractYouTubeOnDevice,
   hasNativeDirectDownloader,
   hasNativeHttp,
@@ -60,9 +61,15 @@ export function DownloadSheet({ url, onClose }: Props) {
   const info = useQuery({
     queryKey: ["media-info", url],
     queryFn: async () => {
-      if (hasNativeHttp() && detectPlatform(url) === "youtube" && !isPlaylistRequest(url)) {
-        const onDevice = await extractYouTubeOnDevice(url).catch(() => null);
-        if (onDevice) return onDevice;
+      if (hasNativeHttp()) {
+        const platform = detectPlatform(url);
+        if (platform === "youtube" && !isPlaylistRequest(url)) {
+          const onDevice = await extractYouTubeOnDevice(url).catch(() => null);
+          if (onDevice) return onDevice;
+        } else if (platform === "instagram") {
+          const onDevice = await extractInstagramOnDevice(url).catch(() => null);
+          if (onDevice) return onDevice;
+        }
       }
       return fetchInfo({ data: { url } });
     },
@@ -113,26 +120,30 @@ export function DownloadSheet({ url, onClose }: Props) {
     return [];
   }, [info.data, activeMode]);
 
-  // Prefer highest playable quality up to 1080p Full HD as the default video pick
+  // Prefer highest playable quality up to 1080p Full HD (and progressive Video+Audio when device cannot mux)
   const defaultFormat = useMemo(() => {
     if (activeMode === "video" || activeMode === "all") {
+      const pool = canMuxOnDevice ? formats : formats.filter((f) => !f.audioUrl);
+      const candidates = pool.length > 0 ? pool : formats;
       return (
-        formats.find((f) => (f.height ?? 0) > 0 && (f.height ?? 0) <= 1080) ?? formats[0]
+        candidates.find((f) => (f.height ?? 0) > 0 && (f.height ?? 0) <= 1080) ?? candidates[0]
       );
     }
     return formats[0];
-  }, [formats, activeMode]);
+  }, [formats, activeMode, canMuxOnDevice]);
 
-  const selected: MediaFormat | undefined =
-    formats.find((f) => f.id === formatId) ?? defaultFormat;
+  const selected: MediaFormat | undefined = formats.find((f) => f.id === formatId) ?? defaultFormat;
 
-  const photos: MediaPhoto[] = info.data?.photos ?? [];
+  const photos: MediaPhoto[] = useMemo(() => info.data?.photos ?? [], [info.data?.photos]);
   const activePhotoIds = useMemo(() => {
     if (selectedPhotos) return selectedPhotos;
     return new Set(photos.map((p) => p.id));
   }, [selectedPhotos, photos]);
 
-  const playlistEntries = info.data?.playlist?.entries ?? [];
+  const playlistEntries = useMemo(
+    () => info.data?.playlist?.entries ?? [],
+    [info.data?.playlist?.entries],
+  );
   const activePlaylistIds = useMemo(() => {
     if (selectedPlaylistIds) return selectedPlaylistIds;
     return new Set(playlistEntries.map((e) => e.id));
@@ -208,7 +219,9 @@ export function DownloadSheet({ url, onClose }: Props) {
                     pct: total ? Math.min(99, (received / total) * 100) : 0,
                     speedBps,
                     etaSec,
-                    note: notePrefix || (total && received >= total * 0.9 ? "Merging audio…" : undefined),
+                    note:
+                      notePrefix ||
+                      (total && received >= total * 0.9 ? "Merging audio…" : undefined),
                   });
                 },
                 controller.signal,
@@ -336,7 +349,13 @@ export function DownloadSheet({ url, onClose }: Props) {
         if (picked.length === 0) return;
         let lastFile = safeFileName(media.playlist.title, playlistPref === "audio" ? "m4a" : "mp4");
         let sumBytes = 0;
+        let savedCount = 0;
         for (let i = 0; i < picked.length; i++) {
+          if (controller.signal.aborted) {
+            const abortErr = new Error("Download cancelled.");
+            abortErr.name = "AbortError";
+            throw abortErr;
+          }
           const entry = picked[i];
           if (!entry) continue;
           setStage({
@@ -346,15 +365,25 @@ export function DownloadSheet({ url, onClose }: Props) {
             note: `Item ${i + 1}/${picked.length}: ${entry.title}`,
           });
           const itemMedia = hasNativeHttp()
-            ? (await extractYouTubeOnDevice(entry.url).catch(() => null)) ??
-              (await fetchInfo({ data: { url: entry.url } }))
+            ? ((await extractYouTubeOnDevice(entry.url).catch(() => null)) ??
+              (await fetchInfo({ data: { url: entry.url } })))
             : await fetchInfo({ data: { url: entry.url } });
+          if (controller.signal.aborted) {
+            const abortErr = new Error("Download cancelled.");
+            abortErr.name = "AbortError";
+            throw abortErr;
+          }
+          const videoFormats = itemMedia.formats.filter((f) => f.kind === "video");
+          const playableVideos = canMuxOnDevice
+            ? videoFormats
+            : videoFormats.filter((f) => !f.audioUrl);
+          const videoPool = playableVideos.length > 0 ? playableVideos : videoFormats;
           const fmt =
             playlistPref === "video"
-              ? itemMedia.formats.find((f) => f.kind === "video" && (f.height ?? 0) <= 1080) ??
-                itemMedia.formats.find((f) => f.kind === "video") ??
-                itemMedia.formats[0]
-              : itemMedia.formats.find((f) => f.kind === "audio") ?? itemMedia.formats[0];
+              ? (videoPool.find((f) => (f.height ?? 0) > 0 && (f.height ?? 0) <= 1080) ??
+                videoPool[0] ??
+                itemMedia.formats[0])
+              : (itemMedia.formats.find((f) => f.kind === "audio") ?? itemMedia.formats[0]);
           if (!fmt) continue;
           const out = await downloadOneFormat(
             itemMedia,
@@ -364,6 +393,7 @@ export function DownloadSheet({ url, onClose }: Props) {
           );
           lastFile = out.fileName;
           sumBytes += out.sizeBytes ?? 0;
+          savedCount++;
           addToLibrary({
             url: itemMedia.url,
             title: itemMedia.title,
@@ -376,6 +406,9 @@ export function DownloadSheet({ url, onClose }: Props) {
             fileName: out.fileName,
             demo: false,
           });
+        }
+        if (savedCount === 0) {
+          throw new Error("No downloadable items were found in this playlist.");
         }
         setStage({ kind: "saved", fileName: lastFile, itemId: crypto.randomUUID() });
         return;
@@ -721,7 +754,10 @@ export function DownloadSheet({ url, onClose }: Props) {
                                     }
                                   >
                                     {f.audioUrl && !canMuxOnDevice
-                                      ? f.label.replace("Video + Audio", "Video only · Audio in APK")
+                                      ? f.label.replace(
+                                          "Video + Audio",
+                                          "Video only · Audio in APK",
+                                        )
                                       : f.label}
                                   </span>
                                   {f.hdr && (

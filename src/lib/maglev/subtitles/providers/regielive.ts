@@ -20,17 +20,27 @@ const MAX_RESULTS = 20;
 /** `descarca-<show>-<subtitle>.zip`, the only shape the site hands out. */
 const FILE_RE = /\/(descarca-\d+-\d+\.zip)$/;
 
+interface RegieLiveItem {
+  titlu?: unknown;
+  url?: unknown;
+  rating?: { nota?: unknown } | null;
+}
+
+interface RegieLiveGroup {
+  subtitrari?: Record<string, RegieLiveItem> | null;
+}
+
 /** The search API answers `{rezultate: {<show id>: {film, subtitrari: {<id>: {titlu, rating:{nota}, url}}}}}`. */
 export function parseSearch(body: string): SubtitleCandidate[] {
-  const j = parseJson(body);
+  const j = parseJson(body) as { rezultate?: Record<string, RegieLiveGroup> } | null;
   const groups = j && typeof j === "object" ? j.rezultate : null;
   if (!groups || typeof groups !== "object" || Array.isArray(groups)) return [];
   const rows: { c: SubtitleCandidate; rating: number }[] = [];
   const seen = new Set<string>();
-  for (const group of Object.values(groups) as any[]) {
+  for (const group of Object.values(groups)) {
     const subs = group && typeof group === "object" ? group.subtitrari : null;
     if (!subs || typeof subs !== "object") continue;
-    for (const [subId, item] of Object.entries(subs) as [string, any][]) {
+    for (const [subId, item] of Object.entries(subs)) {
       if (!item || typeof item !== "object" || seen.has(subId)) continue;
       const title = String(item.titlu ?? "").trim();
       const file = FILE_RE.exec(String(item.url ?? ""))?.[1];

@@ -60,7 +60,7 @@ export function yieldToEvents(): Promise<void> {
 /** UTF-8 when valid, else Latin-1 (every byte becomes the code point of the same value). */
 export function textOf(bytes: Uint8Array): string {
   const utf8 = decodeUtf8Strict(bytes);
-  if (utf8 !== null) return utf8.replace(/^﻿/, "");
+  if (utf8 !== null) return utf8.replace(/^\uFEFF/, "");
   let out = "";
   for (let i = 0; i < bytes.length; i += 8192)
     out += String.fromCharCode(...bytes.subarray(i, i + 8192));

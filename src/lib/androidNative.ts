@@ -3,9 +3,11 @@ import { buildYouTubeFormatList, type RawYouTubeFormat } from "./youtubeFormats"
 import {
   ANDROID_VR_UA,
   ANDROID_YT_UA,
+  IOS_YT_UA,
   extractYouTubeId,
   getGoogleVideoHeaders,
 } from "./youtubeConstants";
+import { extractInstagramWithHttp, instagramMediaToMediaInfo } from "./instagram";
 
 const VISIONOS_UA = "com.google.ios.youtube/1.0 (Apple Vision; U; CPU visionOS 1_0 like Mac OS X)";
 
@@ -19,6 +21,7 @@ interface AndroidBridge {
   startFloatingBubble?: () => string;
   stopFloatingBubble?: () => void;
   readNativeClipboard?: () => string;
+  consumePendingNativeEvents?: () => string;
   httpRequestAsync?: (
     reqId: string,
     url: string,
@@ -46,7 +49,16 @@ interface AndroidBridge {
 }
 
 type NativeEvent =
-  | { type: "http"; reqId: string; ok: boolean; status: number; body?: string; error?: string }
+  | {
+      type: "http";
+      reqId: string;
+      ok: boolean;
+      status: number;
+      url?: string;
+      setCookies?: string[];
+      body?: string;
+      error?: string;
+    }
   | { type: "dl_progress"; jobId: string; received: number; total: number; speedBps: number }
   | { type: "dl_done"; jobId: string; fileName: string; sizeBytes: number }
   | { type: "dl_error"; jobId: string; aborted?: boolean; error: string }
@@ -54,10 +66,7 @@ type NativeEvent =
 
 const clipListeners = new Set<(url: string, fromBubble: boolean) => void>();
 
-const httpWaiters = new Map<
-  string,
-  (ev: Extract<NativeEvent, { type: "http" }>) => void
->();
+const httpWaiters = new Map<string, (ev: Extract<NativeEvent, { type: "http" }>) => void>();
 const dlWaiters = new Map<
   string,
   {
@@ -67,6 +76,41 @@ const dlWaiters = new Map<
   }
 >();
 
+function dispatchNativeEventJson(rawJson: string) {
+  try {
+    const ev = JSON.parse(rawJson) as NativeEvent;
+    if (ev.type === "http") {
+      const cb = httpWaiters.get(ev.reqId);
+      if (cb) {
+        httpWaiters.delete(ev.reqId);
+        cb(ev);
+      }
+    } else if (ev.type === "dl_progress") {
+      dlWaiters.get(ev.jobId)?.onProgress(ev.received, ev.total, ev.speedBps);
+    } else if (ev.type === "dl_done") {
+      const d = dlWaiters.get(ev.jobId);
+      if (d) {
+        dlWaiters.delete(ev.jobId);
+        d.resolve({ fileName: ev.fileName, sizeBytes: ev.sizeBytes });
+      }
+    } else if (ev.type === "dl_error") {
+      const d = dlWaiters.get(ev.jobId);
+      if (d) {
+        dlWaiters.delete(ev.jobId);
+        const err = new Error(ev.aborted ? "Download cancelled." : ev.error);
+        if (ev.aborted) err.name = "AbortError";
+        d.reject(err);
+      }
+    } else if (ev.type === "clipboard_url" && ev.url) {
+      for (const listener of clipListeners) {
+        listener(ev.url, Boolean(ev.fromBubble));
+      }
+    }
+  } catch {
+    // ignore malformed bridge event
+  }
+}
+
 function ensureDispatcher() {
   if (typeof window === "undefined") return;
   const w = window as Window & {
@@ -74,40 +118,22 @@ function ensureDispatcher() {
     AndroidEvaBridge?: AndroidBridge;
   };
   if (!w.__evaNativeEvent) {
-    w.__evaNativeEvent = (rawJson: string) => {
-      try {
-        const ev = JSON.parse(rawJson) as NativeEvent;
-        if (ev.type === "http") {
-          const cb = httpWaiters.get(ev.reqId);
-          if (cb) {
-            httpWaiters.delete(ev.reqId);
-            cb(ev);
-          }
-        } else if (ev.type === "dl_progress") {
-          dlWaiters.get(ev.jobId)?.onProgress(ev.received, ev.total, ev.speedBps);
-        } else if (ev.type === "dl_done") {
-          const d = dlWaiters.get(ev.jobId);
-          if (d) {
-            dlWaiters.delete(ev.jobId);
-            d.resolve({ fileName: ev.fileName, sizeBytes: ev.sizeBytes });
-          }
-        } else if (ev.type === "dl_error") {
-          const d = dlWaiters.get(ev.jobId);
-          if (d) {
-            dlWaiters.delete(ev.jobId);
-            const err = new Error(ev.aborted ? "Download cancelled." : ev.error);
-            if (ev.aborted) err.name = "AbortError";
-            d.reject(err);
-          }
-        } else if (ev.type === "clipboard_url" && ev.url) {
-          for (const listener of clipListeners) {
-            listener(ev.url, Boolean(ev.fromBubble));
-          }
+    w.__evaNativeEvent = dispatchNativeEventJson;
+    try {
+      const rawPending = w.AndroidEvaBridge?.consumePendingNativeEvents?.();
+      if (rawPending) {
+        const list = JSON.parse(rawPending) as unknown;
+        if (Array.isArray(list)) {
+          queueMicrotask(() => {
+            for (const item of list) {
+              if (typeof item === "string") dispatchNativeEventJson(item);
+            }
+          });
         }
-      } catch {
-        // ignore malformed bridge event
       }
-    };
+    } catch {
+      // ignore pending event parse error
+    }
   }
 }
 
@@ -176,7 +202,7 @@ export function onNativeClipboardUrl(cb: (url: string, fromBubble: boolean) => v
 export function nativeHttpRequest(
   url: string,
   opts: { method?: "GET" | "POST"; headers?: Record<string, string>; body?: string } = {},
-): Promise<{ ok: boolean; status: number; body: string }> {
+): Promise<{ ok: boolean; status: number; url: string; setCookies: string[]; body: string }> {
   const bridge = getBridge();
   if (!bridge?.httpRequestAsync) {
     return Promise.reject(new Error("Native HTTP bridge unavailable"));
@@ -193,7 +219,13 @@ export function nativeHttpRequest(
       if (ev.error && !ev.status) {
         reject(new Error(ev.error));
       } else {
-        resolve({ ok: ev.ok, status: ev.status, body: ev.body || "" });
+        resolve({
+          ok: ev.ok,
+          status: ev.status,
+          url: ev.url || url,
+          setCookies: Array.isArray(ev.setCookies) ? ev.setCookies : [],
+          body: ev.body || "",
+        });
       }
     });
     bridge.httpRequestAsync!(
@@ -229,9 +261,23 @@ async function fetchNativeVisitorData(): Promise<string> {
   return "";
 }
 
+interface NativeInnertubeResponse {
+  playabilityStatus?: { status?: string };
+  videoDetails?: {
+    title?: string;
+    author?: string;
+    lengthSeconds?: string | number;
+    thumbnail?: { thumbnails?: Array<{ url?: string }> };
+  };
+  streamingData?: {
+    formats?: RawYouTubeFormat[];
+    adaptiveFormats?: RawYouTubeFormat[];
+  };
+}
+
 /**
  * Extracts YouTube & Shorts directly on the Android device's own IP (bypassing cloud datacenter bot-checks).
- * Uses ANDROID 21.03.36 (which works for Shorts + full MP4 downloads) and ANDROID_VR 1.60.19.
+ * Uses ANDROID 21.03.36, ANDROID_VR 1.65.10 (with visitorData), VISIONOS 0.1, and IOS 20.10.4 fallback.
  */
 export async function extractYouTubeOnDevice(url: string): Promise<MediaInfo | null> {
   if (!hasNativeHttp()) return null;
@@ -240,7 +286,16 @@ export async function extractYouTubeOnDevice(url: string): Promise<MediaInfo | n
 
   const visitorData = await fetchNativeVisitorData();
 
-  const callAndroidPlayer = async () => {
+  const hasDirectStreamUrls = (resp: NativeInnertubeResponse | null): boolean => {
+    if (resp?.playabilityStatus?.status !== "OK") return false;
+    const prog = Array.isArray(resp.streamingData?.formats) ? resp.streamingData.formats : [];
+    const adp = Array.isArray(resp.streamingData?.adaptiveFormats)
+      ? resp.streamingData.adaptiveFormats
+      : [];
+    return [...prog, ...adp].some((f) => typeof f?.url === "string" && f.url.length > 0);
+  };
+
+  const callAndroidPlayer = async (): Promise<NativeInnertubeResponse | null> => {
     try {
       const res = await nativeHttpRequest(
         "https://www.youtube.com/youtubei/v1/player?prettyPrint=false&alt=json",
@@ -249,7 +304,6 @@ export async function extractYouTubeOnDevice(url: string): Promise<MediaInfo | n
           headers: {
             "Content-Type": "application/json",
             "User-Agent": ANDROID_YT_UA,
-            Origin: "https://www.youtube.com",
             "X-Goog-Api-Format-Version": "2",
             ...(visitorData ? { "X-Goog-Visitor-Id": visitorData } : {}),
             "X-YouTube-Client-Name": "3",
@@ -286,13 +340,13 @@ export async function extractYouTubeOnDevice(url: string): Promise<MediaInfo | n
         },
       );
       if (!res.ok) return null;
-      return JSON.parse(res.body) as any;
+      return JSON.parse(res.body) as NativeInnertubeResponse;
     } catch {
       return null;
     }
   };
 
-  const callVrPlayer = async () => {
+  const callVrPlayer = async (): Promise<NativeInnertubeResponse | null> => {
     try {
       const res = await nativeHttpRequest(
         "https://www.youtube.com/youtubei/v1/player?prettyPrint=false&alt=json",
@@ -301,16 +355,17 @@ export async function extractYouTubeOnDevice(url: string): Promise<MediaInfo | n
           headers: {
             "Content-Type": "application/json",
             "User-Agent": ANDROID_VR_UA,
-            Origin: "https://www.youtube.com",
             "X-Goog-Api-Format-Version": "2",
+            ...(visitorData ? { "X-Goog-Visitor-Id": visitorData } : {}),
             "X-YouTube-Client-Name": "28",
-            "X-YouTube-Client-Version": "1.60.19",
+            "X-YouTube-Client-Version": "1.65.10",
           },
           body: JSON.stringify({
             context: {
               client: {
                 clientName: "ANDROID_VR",
-                clientVersion: "1.60.19",
+                clientVersion: "1.65.10",
+                ...(visitorData ? { visitorData } : {}),
                 deviceMake: "Oculus",
                 deviceModel: "Quest 3",
                 androidSdkVersion: 32,
@@ -319,6 +374,7 @@ export async function extractYouTubeOnDevice(url: string): Promise<MediaInfo | n
                 hl: "en",
                 gl: "US",
               },
+              user: { enableSafetyMode: false, lockedSafetyMode: false },
             },
             videoId,
             contentCheckOk: true,
@@ -327,13 +383,13 @@ export async function extractYouTubeOnDevice(url: string): Promise<MediaInfo | n
         },
       );
       if (!res.ok) return null;
-      return JSON.parse(res.body) as any;
+      return JSON.parse(res.body) as NativeInnertubeResponse;
     } catch {
       return null;
     }
   };
 
-  const callVisionOsPlayer = async () => {
+  const callVisionOsPlayer = async (): Promise<NativeInnertubeResponse | null> => {
     try {
       const res = await nativeHttpRequest(
         "https://www.youtube.com/youtubei/v1/player?prettyPrint=false&alt=json",
@@ -342,12 +398,14 @@ export async function extractYouTubeOnDevice(url: string): Promise<MediaInfo | n
           headers: {
             "Content-Type": "application/json",
             "User-Agent": VISIONOS_UA,
+            ...(visitorData ? { "X-Goog-Visitor-Id": visitorData } : {}),
           },
           body: JSON.stringify({
             context: {
               client: {
                 clientName: "VISIONOS",
                 clientVersion: "0.1",
+                ...(visitorData ? { visitorData } : {}),
                 osName: "visionOS",
                 osVersion: "1.0",
                 deviceMake: "Apple",
@@ -363,7 +421,49 @@ export async function extractYouTubeOnDevice(url: string): Promise<MediaInfo | n
         },
       );
       if (!res.ok) return null;
-      return JSON.parse(res.body) as any;
+      return JSON.parse(res.body) as NativeInnertubeResponse;
+    } catch {
+      return null;
+    }
+  };
+
+  const callIosPlayer = async (): Promise<NativeInnertubeResponse | null> => {
+    try {
+      const res = await nativeHttpRequest(
+        "https://www.youtube.com/youtubei/v1/player?prettyPrint=false&alt=json",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "User-Agent": IOS_YT_UA,
+            "X-Goog-Api-Format-Version": "2",
+            ...(visitorData ? { "X-Goog-Visitor-Id": visitorData } : {}),
+            "X-YouTube-Client-Name": "5",
+            "X-YouTube-Client-Version": "20.10.4",
+          },
+          body: JSON.stringify({
+            context: {
+              client: {
+                clientName: "IOS",
+                clientVersion: "20.10.4",
+                ...(visitorData ? { visitorData } : {}),
+                deviceMake: "Apple",
+                deviceModel: "iPhone16,2",
+                osName: "iPhone",
+                osVersion: "18.3.2",
+                hl: "en",
+                gl: "US",
+              },
+              user: { enableSafetyMode: false, lockedSafetyMode: false },
+            },
+            videoId,
+            contentCheckOk: true,
+            racyCheckOk: true,
+          }),
+        },
+      );
+      if (!res.ok) return null;
+      return JSON.parse(res.body) as NativeInnertubeResponse;
     } catch {
       return null;
     }
@@ -371,26 +471,31 @@ export async function extractYouTubeOnDevice(url: string): Promise<MediaInfo | n
 
   const [androidJson, vrJson] = await Promise.all([callAndroidPlayer(), callVrPlayer()]);
 
+  const vrOk = hasDirectStreamUrls(vrJson) ? vrJson : null;
+  const androidOk = hasDirectStreamUrls(androidJson) ? androidJson : null;
   const vrAdaptiveOk =
-    vrJson?.playabilityStatus?.status === "OK" &&
-    Array.isArray(vrJson?.streamingData?.adaptiveFormats) &&
-    vrJson.streamingData.adaptiveFormats.some((f: any) => typeof f?.url === "string");
+    Boolean(vrOk) &&
+    Array.isArray(vrOk?.streamingData?.adaptiveFormats) &&
+    vrOk.streamingData.adaptiveFormats.some((f) => typeof f?.url === "string");
 
-  // Only query VISIONOS if ANDROID_VR did not return adaptive HD streams
+  // Query VISIONOS if ANDROID_VR did not return adaptive HD streams
   const visionJson = vrAdaptiveOk ? null : await callVisionOsPlayer();
+  const visionOk = hasDirectStreamUrls(visionJson) ? visionJson : null;
 
-  const active =
-    vrJson?.playabilityStatus?.status === "OK"
-      ? vrJson
-      : visionJson?.playabilityStatus?.status === "OK"
-        ? visionJson
-        : androidJson?.playabilityStatus?.status === "OK"
-          ? androidJson
-          : null;
+  // Last-resort IOS 20.10.4 if ANDROID_VR, VISIONOS, and ANDROID all returned zero playable stream URLs
+  const iosJson = vrOk || visionOk || androidOk ? null : await callIosPlayer();
+  const iosOk = hasDirectStreamUrls(iosJson) ? iosJson : null;
+
+  const active = vrOk || visionOk || androidOk || iosOk;
   if (!active) return null;
 
   const details =
-    active.videoDetails || androidJson?.videoDetails || vrJson?.videoDetails || visionJson?.videoDetails || {};
+    active.videoDetails ||
+    androidJson?.videoDetails ||
+    vrJson?.videoDetails ||
+    visionJson?.videoDetails ||
+    iosJson?.videoDetails ||
+    {};
   const title =
     typeof details.title === "string" && details.title.trim() ? details.title : "YouTube Video";
   const author =
@@ -398,28 +503,30 @@ export async function extractYouTubeOnDevice(url: string): Promise<MediaInfo | n
       ? details.author
       : "YouTube Creator";
   const durationSec = Math.round(Number(details.lengthSeconds) || 0);
-  const thumbs: any[] = details.thumbnail?.thumbnails || [];
+  const thumbs = details.thumbnail?.thumbnails || [];
   const thumbnail =
-    (typeof thumbs[thumbs.length - 1]?.url === "string" ? thumbs[thumbs.length - 1].url : "") ||
+    (typeof thumbs[thumbs.length - 1]?.url === "string" ? thumbs[thumbs.length - 1]?.url : "") ||
     `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
 
   const progList: RawYouTubeFormat[] = [
-    ...(Array.isArray(androidJson?.streamingData?.formats) ? androidJson.streamingData.formats : []),
-    ...(Array.isArray(vrJson?.streamingData?.formats) ? vrJson.streamingData.formats : []),
-    ...(Array.isArray(visionJson?.streamingData?.formats) ? visionJson.streamingData.formats : []),
+    ...(Array.isArray(androidOk?.streamingData?.formats) ? androidOk.streamingData.formats : []),
+    ...(Array.isArray(vrOk?.streamingData?.formats) ? vrOk.streamingData.formats : []),
+    ...(Array.isArray(visionOk?.streamingData?.formats) ? visionOk.streamingData.formats : []),
+    ...(Array.isArray(iosOk?.streamingData?.formats) ? iosOk.streamingData.formats : []),
   ];
 
   const allAdaptive: RawYouTubeFormat[] = [
-    ...(vrJson?.playabilityStatus?.status === "OK" && Array.isArray(vrJson?.streamingData?.adaptiveFormats)
-      ? vrJson.streamingData.adaptiveFormats
+    ...(Array.isArray(vrOk?.streamingData?.adaptiveFormats)
+      ? vrOk.streamingData.adaptiveFormats
       : []),
-    ...(visionJson?.playabilityStatus?.status === "OK" &&
-    Array.isArray(visionJson?.streamingData?.adaptiveFormats)
-      ? visionJson.streamingData.adaptiveFormats
+    ...(Array.isArray(visionOk?.streamingData?.adaptiveFormats)
+      ? visionOk.streamingData.adaptiveFormats
       : []),
-    ...(androidJson?.playabilityStatus?.status === "OK" &&
-    Array.isArray(androidJson?.streamingData?.adaptiveFormats)
-      ? androidJson.streamingData.adaptiveFormats
+    ...(Array.isArray(androidOk?.streamingData?.adaptiveFormats)
+      ? androidOk.streamingData.adaptiveFormats
+      : []),
+    ...(Array.isArray(iosOk?.streamingData?.adaptiveFormats)
+      ? iosOk.streamingData.adaptiveFormats
       : []),
   ];
 
@@ -442,6 +549,23 @@ export async function extractYouTubeOnDevice(url: string): Promise<MediaInfo | n
     formats,
     demo: false,
   };
+}
+
+/**
+ * Extracts Instagram reels, posts, carousels, and /share/ links directly on the Android device's own IP
+ * via AndroidEvaBridge.httpRequestAsync (avoiding cloud datacenter IP 429/login gates).
+ */
+export async function extractInstagramOnDevice(url: string): Promise<MediaInfo | null> {
+  if (!hasNativeHttp()) return null;
+  try {
+    const insta = await extractInstagramWithHttp(url, (targetUrl, opts) =>
+      nativeHttpRequest(targetUrl, opts),
+    );
+    if (!insta) return null;
+    return instagramMediaToMediaInfo(url, insta);
+  } catch {
+    return null;
+  }
 }
 
 export function downloadUrlNatively(

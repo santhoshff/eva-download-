@@ -1,7 +1,7 @@
 export const ANDROID_VR_UA =
-  "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+  "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
 export const IOS_YT_UA =
-  "com.google.ios.youtube/20.03.02 (iPhone16,2; U; CPU iOS 18_2_0 like Mac OS X;)";
+  "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)";
 export const ANDROID_YT_UA =
   "com.google.android.youtube/21.03.36(Linux; U; Android 16; en_US; SM-S908E Build/TP1A.220624.014) gzip";
 export const WEB_YT_UA =
@@ -28,7 +28,9 @@ export function extractYouTubeId(url: string): string | null {
   } catch {
     // ignore
   }
-  const match = url.match(/(?:youtu\.be\/|watch\?v=|shorts\/|embed\/|live\/)([a-zA-Z0-9_-]{6,12})/i);
+  const match = url.match(
+    /(?:youtu\.be\/|watch\?v=|shorts\/|embed\/|live\/)([a-zA-Z0-9_-]{6,12})/i,
+  );
   return match && match[1] ? match[1] : null;
 }
 

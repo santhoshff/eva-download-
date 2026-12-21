@@ -31,6 +31,7 @@ import androidx.core.content.ContextCompat;
 
 import com.getcapacitor.BridgeActivity;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
@@ -46,8 +47,10 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.Queue;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -73,8 +76,10 @@ public class MainActivity extends BridgeActivity {
 
     private final Map<String, PendingSave> activeSaves = new ConcurrentHashMap<>();
     private final Map<String, AtomicBoolean> activeDownloadCancels = new ConcurrentHashMap<>();
+    private final Queue<String> pendingNativeEvents = new ConcurrentLinkedQueue<>();
     private final ExecutorService bgExecutor = Executors.newFixedThreadPool(4);
     private boolean bridgeReady = false;
+    private volatile boolean jsDispatcherReady = false;
     private boolean pendingBubbleCheck = false;
     private String lastEmittedClipUrl = null;
 
@@ -96,6 +101,7 @@ public class MainActivity extends BridgeActivity {
         setupWebViewBridge();
         WebView webView = getBridge() != null ? getBridge().getWebView() : null;
         if (webView != null) {
+            jsDispatcherReady = false;
             String shareTarget = resolveShareTargetUrl(getIntent());
             String base = APP_BASE_URL.endsWith("/")
                     ? APP_BASE_URL.substring(0, APP_BASE_URL.length() - 1)
@@ -111,18 +117,22 @@ public class MainActivity extends BridgeActivity {
         super.onNewIntent(intent);
         setIntent(intent);
         if (!bridgeReady) return;
-        if (intent != null && intent.getBooleanExtra(FloatingBubbleService.EXTRA_FROM_BUBBLE, false)) {
+        boolean fromBubble = intent != null && intent.getBooleanExtra(FloatingBubbleService.EXTRA_FROM_BUBBLE, false);
+        if (fromBubble) {
             pendingBubbleCheck = true;
         }
         String target = resolveShareTargetUrl(intent);
         if (target != null && getBridge() != null) {
             WebView webView = getBridge().getWebView();
             if (webView != null) {
+                pendingBubbleCheck = false;
+                jsDispatcherReady = false;
                 webView.post(() -> webView.loadUrl(target));
             }
             return;
         }
-        if (pendingBubbleCheck) {
+        if (fromBubble) {
+            pendingBubbleCheck = false;
             WebView webView = getBridge() != null ? getBridge().getWebView() : null;
             if (webView != null) {
                 webView.postDelayed(() -> dispatchNativeClipboardUrl(true), 120);
@@ -193,10 +203,18 @@ public class MainActivity extends BridgeActivity {
     }
 
     private void emitJsEvent(JSONObject payload) {
+        String raw = payload.toString();
+        if (!jsDispatcherReady) {
+            if (pendingNativeEvents.size() >= 16) {
+                pendingNativeEvents.poll();
+            }
+            pendingNativeEvents.offer(raw);
+            return;
+        }
         if (getBridge() == null) return;
         WebView webView = getBridge().getWebView();
         if (webView == null) return;
-        String quoted = JSONObject.quote(payload.toString());
+        String quoted = JSONObject.quote(raw);
         webView.post(() ->
                 webView.evaluateJavascript(
                         "window.__evaNativeEvent && window.__evaNativeEvent(" + quoted + ");",
@@ -468,6 +486,7 @@ public class MainActivity extends BridgeActivity {
             if (isGoogleVideo && status == 206 && crTotal > 0) {
                 // Stream 2 MB Range chunks so adaptive YouTube CDN streams never throttle or stall
                 while (true) {
+                    long chunkRead = 0L;
                     try (InputStream is = conn.getInputStream()) {
                         int n;
                         while ((n = is.read(buf)) != -1) {
@@ -476,6 +495,7 @@ public class MainActivity extends BridgeActivity {
                             }
                             out.write(buf, 0, n);
                             received += n;
+                            chunkRead += n;
                             if (listener != null) {
                                 listener.onChunk(received, total);
                             }
@@ -486,6 +506,9 @@ public class MainActivity extends BridgeActivity {
 
                     if (received >= crTotal) {
                         break;
+                    }
+                    if (chunkRead <= 0L) {
+                        throw new Exception("CDN chunk stalled before completion");
                     }
                     if (cancelled.get()) {
                         throw new Exception("ABORTED");
@@ -500,7 +523,7 @@ public class MainActivity extends BridgeActivity {
                             30_000
                     );
                     int chunkCode = conn.getResponseCode();
-                    if (chunkCode < 200 || chunkCode >= 300) {
+                    if (chunkCode != 206) {
                         throw new Exception("CDN chunk returned HTTP " + chunkCode);
                     }
                 }
@@ -615,7 +638,7 @@ public class MainActivity extends BridgeActivity {
             muxer.start();
             muxerStarted = true;
 
-            ByteBuffer buf = ByteBuffer.allocateDirect(1024 * 1024);
+            ByteBuffer buf = ByteBuffer.allocateDirect(4 * 1024 * 1024);
             copyTrackSamples(vExtractor, muxer, outVTrack, buf, cancelled);
             copyTrackSamples(aExtractor, muxer, outATrack, buf, cancelled);
         } finally {
@@ -730,6 +753,17 @@ public class MainActivity extends BridgeActivity {
         }
 
         @JavascriptInterface
+        public String consumePendingNativeEvents() {
+            jsDispatcherReady = true;
+            JSONArray arr = new JSONArray();
+            String item;
+            while ((item = pendingNativeEvents.poll()) != null) {
+                arr.put(item);
+            }
+            return arr.toString();
+        }
+
+        @JavascriptInterface
         public void httpRequestAsync(String reqId, String urlStr, String method, String headersJson, String body) {
             bgExecutor.execute(() -> {
                 HttpURLConnection conn = null;
@@ -754,6 +788,11 @@ public class MainActivity extends BridgeActivity {
                     }
                     out.put("ok", code >= 200 && code < 300);
                     out.put("status", code);
+                    out.put("url", conn.getURL().toString());
+                    java.util.List<String> sc = conn.getHeaderFields().get("Set-Cookie");
+                    if (sc != null && !sc.isEmpty()) {
+                        out.put("setCookies", new JSONArray(sc));
+                    }
                     out.put("body", baos.toString(StandardCharsets.UTF_8.name()));
                 } catch (Exception e) {
                     try {

@@ -397,7 +397,7 @@ export function hasSubtitleCues(text: string): boolean {
 
 /** From the content: `WEBVTT`; `[Script Info]` for ASS/SSA (`[V4 Styles]` without the plus is SSA); otherwise SRT. */
 export function detectFormat(text: string): SubFormat {
-  const head = text.replace(/^﻿/, "").trimStart();
+  const head = text.replace(/^\uFEFF/, "").trimStart();
   if (/^WEBVTT/.test(head)) return "vtt";
   if (/^\[Script Info\]/i.test(head) || /^\s*\[Script Info\]/im.test(text.slice(0, 2048))) {
     return /^\[V4 Styles\]/im.test(text) && !/^\[V4\+ Styles\]/im.test(text) ? "ssa" : "ass";

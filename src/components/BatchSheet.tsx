@@ -6,10 +6,13 @@ import { extractLinks, type FoundLink } from "@/lib/maglev/linkBatch";
 import { PLATFORM_LABEL, detectPlatform } from "@/lib/media";
 import { saveBlob } from "@/lib/saveFile";
 import {
+  downloadMuxedNatively,
   downloadUrlNatively,
+  extractInstagramOnDevice,
   extractYouTubeOnDevice,
   hasNativeDirectDownloader,
   hasNativeHttp,
+  hasNativeMuxer,
 } from "@/lib/androidNative";
 
 interface Props {
@@ -52,6 +55,7 @@ export function BatchSheet({ initialText, onClose, onOpenSingle }: Props) {
   );
   const [running, setRunning] = useState(false);
   const cancelRef = useRef(false);
+  const abortRef = useRef<AbortController | null>(null);
 
   const toggleKey = (l: FoundLink) => {
     if (l.kind === "own_network" || l.kind === "unsupported" || l.kind === "playlist") return;
@@ -77,18 +81,25 @@ export function BatchSheet({ initialText, onClose, onOpenSingle }: Props) {
     const queue = links.filter((l) => selectedKeys.has(l.key));
     if (queue.length === 0) return;
     cancelRef.current = false;
+    const controller = new AbortController();
+    abortRef.current = controller;
     setRunning(true);
+    const canMux = hasNativeMuxer();
 
     for (const item of queue) {
-      if (cancelRef.current) break;
+      if (cancelRef.current || controller.signal.aborted) break;
       setStatuses((s) => ({ ...s, [item.key]: { state: "reading", note: "Reading link…" } }));
       try {
-        const media =
-          hasNativeHttp() && detectPlatform(item.url) === "youtube"
-            ? (await extractYouTubeOnDevice(item.url).catch(() => null)) ??
-              (await fetchInfo({ data: { url: item.url } }))
-            : await fetchInfo({ data: { url: item.url } });
-        if (cancelRef.current) break;
+        const platform = detectPlatform(item.url);
+        const onDevice = hasNativeHttp()
+          ? platform === "youtube"
+            ? await extractYouTubeOnDevice(item.url).catch(() => null)
+            : platform === "instagram"
+              ? await extractInstagramOnDevice(item.url).catch(() => null)
+              : null
+          : null;
+        const media = onDevice ?? (await fetchInfo({ data: { url: item.url } }));
+        if (cancelRef.current || controller.signal.aborted) break;
 
         if (
           media.errorMessage ||
@@ -102,7 +113,18 @@ export function BatchSheet({ initialText, onClose, onOpenSingle }: Props) {
         }
 
         const photo = media.photos?.[0];
-        const chosen = media.formats.find((f) => f.kind === kindPref) ?? media.formats[0];
+        let chosen = media.formats[0];
+        if (kindPref === "audio") {
+          chosen = media.formats.find((f) => f.kind === "audio") ?? media.formats[0];
+        } else {
+          const videos = media.formats.filter((f) => f.kind === "video");
+          const playable = canMux ? videos : videos.filter((f) => !f.audioUrl);
+          const pool = playable.length > 0 ? playable : videos;
+          chosen =
+            pool.find((f) => (f.height ?? 0) > 0 && (f.height ?? 0) <= 1080) ??
+            pool[0] ??
+            media.formats[0];
+        }
 
         if (!chosen && photo) {
           setStatuses((s) => ({
@@ -111,6 +133,7 @@ export function BatchSheet({ initialText, onClose, onOpenSingle }: Props) {
           }));
           const res = await fetch(
             `/api/download?url=${encodeURIComponent(media.url)}&format=photo&directUrl=${encodeURIComponent(photo.url)}`,
+            { signal: controller.signal },
           );
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const blob = await res.blob();
@@ -158,16 +181,29 @@ export function BatchSheet({ initialText, onClose, onOpenSingle }: Props) {
                     ? "audio/mpeg"
                     : "audio/mp4"
                 : "video/mp4";
-            const out = await downloadUrlNatively(
-              chosen.directUrl,
-              media.url,
-              fileName,
-              mimeType,
-              () => {},
-            );
+            const out =
+              chosen.audioUrl && chosen.kind === "video" && canMux
+                ? await downloadMuxedNatively(
+                    chosen.directUrl,
+                    chosen.audioUrl,
+                    media.url,
+                    fileName,
+                    mimeType,
+                    () => {},
+                    controller.signal,
+                  )
+                : await downloadUrlNatively(
+                    chosen.directUrl,
+                    media.url,
+                    fileName,
+                    mimeType,
+                    () => {},
+                    controller.signal,
+                  );
             savedSize = out.sizeBytes || savedSize;
             savedByNative = true;
-          } catch {
+          } catch (nativeErr) {
+            if ((nativeErr as Error).name === "AbortError") throw nativeErr;
             // Fall through to server proxy
           }
         }
@@ -180,6 +216,7 @@ export function BatchSheet({ initialText, onClose, onOpenSingle }: Props) {
             : "";
           const res = await fetch(
             `/api/download?url=${encodeURIComponent(media.url)}&format=${encodeURIComponent(chosen.id)}${directParam}${streamParam}`,
+            { signal: controller.signal },
           );
           if (!res.ok) {
             const body = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
@@ -203,12 +240,18 @@ export function BatchSheet({ initialText, onClose, onOpenSingle }: Props) {
         });
         setStatuses((s) => ({ ...s, [item.key]: { state: "saved", note: chosen.label } }));
       } catch (e) {
+        const err = e as Error;
         setStatuses((s) => ({
           ...s,
-          [item.key]: { state: "error", note: e instanceof Error ? e.message : "Failed" },
+          [item.key]: {
+            state: "error",
+            note: err.name === "AbortError" ? "Stopped" : err.message || "Failed",
+          },
         }));
+        if (err.name === "AbortError") break;
       }
     }
+    abortRef.current = null;
     setRunning(false);
   };
 
@@ -233,8 +276,12 @@ export function BatchSheet({ initialText, onClose, onOpenSingle }: Props) {
           </div>
           <button
             onClick={() => {
-              if (running) cancelRef.current = true;
-              else onClose();
+              if (running) {
+                cancelRef.current = true;
+                abortRef.current?.abort();
+              } else {
+                onClose();
+              }
             }}
             className="eyebrow rounded-full border border-line/20 px-3 py-1.5 hover:text-ink"
           >

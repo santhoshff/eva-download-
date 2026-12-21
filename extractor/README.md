@@ -14,13 +14,14 @@ Deploying this lightweight microservice on a residential or standard VPS (Hetzne
 
 ## API Contract
 
-| Endpoint | Method | Parameters | Description |
-| :--- | :--- | :--- | :--- |
-| `/download` | `GET` | `url` (required), `format` (optional) | Streams video or extracted audio directly to the HTTP response with proper headers. |
-| `/info` | `GET` | `url` (required) | Returns JSON metadata (title, formats, thumbnail, duration). |
-| `/health` | `GET` | _None_ | Returns service uptime and `yt-dlp` version. |
+| Endpoint    | Method | Parameters                            | Description                                                                         |
+| :---------- | :----- | :------------------------------------ | :---------------------------------------------------------------------------------- |
+| `/download` | `GET`  | `url` (required), `format` (optional) | Streams video or extracted audio directly to the HTTP response with proper headers. |
+| `/info`     | `GET`  | `url` (required)                      | Returns JSON metadata (title, formats, thumbnail, duration).                        |
+| `/health`   | `GET`  | _None_                                | Returns service uptime and `yt-dlp` version.                                        |
 
 ### Download Examples
+
 ```bash
 # Video download
 curl -O -J "http://<YOUR_VPS_IP>:3000/download?url=https://www.youtube.com/watch?v=dQw4w9WgXcQ&format=best"
@@ -36,6 +37,7 @@ curl -O -J "http://<YOUR_VPS_IP>:3000/download?url=https://www.youtube.com/watch
 Requires Docker & Docker Compose installed on your VPS.
 
 ### 1. Transfer the extractor folder to your VPS
+
 ```bash
 scp -r extractor root@<YOUR_VPS_IP>:/opt/eva-extractor
 ssh root@<YOUR_VPS_IP>
@@ -43,11 +45,13 @@ cd /opt/eva-extractor
 ```
 
 ### 2. Start the container
+
 ```bash
 docker compose up -d --build
 ```
 
 ### 3. Verify it is running
+
 ```bash
 curl http://localhost:3000/health
 # Output: {"status":"ok","ytdlpVersion":"2024.xx.xx","uptimeSec":5,...}
@@ -60,6 +64,7 @@ curl http://localhost:3000/health
 If you prefer running without Docker:
 
 ### 1. Install prerequisites
+
 ```bash
 sudo apt update && sudo apt install -y curl ffmpeg python3 python3-pip
 
@@ -73,6 +78,7 @@ sudo chmod a+rx /usr/local/bin/yt-dlp
 ```
 
 ### 2. Setup application
+
 ```bash
 sudo mkdir -p /opt/eva-extractor
 sudo cp -r . /opt/eva-extractor/
@@ -81,6 +87,7 @@ npm install --omit=dev
 ```
 
 ### 3. Enable Systemd Service
+
 ```bash
 sudo cp eva-extractor.service /etc/systemd/system/
 sudo systemctl daemon-reload
@@ -88,6 +95,7 @@ sudo systemctl enable --now eva-extractor
 ```
 
 ### 4. Check status & logs
+
 ```bash
 sudo systemctl status eva-extractor
 sudo journalctl -u eva-extractor -f
@@ -105,7 +113,7 @@ Once your extractor service is running:
    ```env
    EVA_EXTRACTOR_URL=http://<YOUR_VPS_IP>:3000
    ```
-   *(Or your HTTPS domain if you put Nginx/Caddy or Cloudflare in front of it: `https://extractor.yourdomain.com`)*
+   _(Or your HTTPS domain if you put Nginx/Caddy or Cloudflare in front of it: `https://extractor.yourdomain.com`)_
 4. Redeploy your Vercel project.
 
 All YouTube download requests will now be processed seamlessly by your extractor microservice!

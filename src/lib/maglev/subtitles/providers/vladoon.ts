@@ -20,7 +20,21 @@ function episodeTuple(text: string): [number, number] | null {
   return m ? [Number(m[1]), Number(m[2])] : null;
 }
 
-function releaseNames(item: any): string[] {
+interface VladoonItem {
+  id?: unknown;
+  title?: string;
+  original_title?: string;
+  type?: unknown;
+  season?: unknown;
+  episode?: unknown;
+  episode_type?: unknown;
+  year?: unknown;
+  release_names?: unknown;
+  downloads?: unknown;
+  upload_date?: unknown;
+}
+
+function releaseNames(item: VladoonItem | null | undefined): string[] {
   const r = item?.release_names;
   if (typeof r === "string") return r ? [r] : [];
   return Array.isArray(r)
@@ -43,7 +57,7 @@ export function searchUrl(base: string, q: SubtitleQuery): string | null {
 }
 
 /** A tv item covers the episode when it names it, one of its releases carries it, or it is a pack of that season. */
-function coversEpisode(item: any, season: number, episode: number): boolean {
+function coversEpisode(item: VladoonItem, season: number, episode: number): boolean {
   if (item.season === season && item.episode === episode) return true;
   for (const r of releaseNames(item)) {
     const t = episodeTuple(r);
@@ -54,15 +68,16 @@ function coversEpisode(item: any, season: number, episode: number): boolean {
 
 /** `{results: [...]}`. Items for other titles, years or episodes are dropped. */
 export function parseSearch(body: string, q: SubtitleQuery): SubtitleCandidate[] {
-  const j = parseJson(body);
+  const j = parseJson(body) as { results?: unknown } | null;
   if (!j || typeof j !== "object") throw new ProviderError("parse", "Unexpected response");
   const list = j.results;
   if (list === undefined || list === null) return [];
   if (!Array.isArray(list)) throw new ProviderError("parse", "Unexpected response");
   const ep = episodeOf(q);
   const out: SubtitleCandidate[] = [];
-  for (const item of list) {
-    if (!item || typeof item !== "object") continue;
+  for (const rawItem of list) {
+    if (!rawItem || typeof rawItem !== "object") continue;
+    const item = rawItem as VladoonItem;
     const id = String(item.id ?? "");
     if (!/^[1-9]\d*$/.test(id)) continue;
     if (!sameTitle(item.original_title, q.title) && !sameTitle(item.title, q.title)) continue;

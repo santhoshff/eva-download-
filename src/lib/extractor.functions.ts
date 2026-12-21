@@ -22,8 +22,8 @@ import {
 } from "./maglev/photoReader";
 import { extractYouTubePlaylist } from "./maglev/playlistReader";
 import { probeHlsOrDash } from "./maglev/streamParser";
-import { extractInstagram } from "./instagram";
-import { extractYouTube } from "./youtube";
+import { extractInstagram, instagramMediaToMediaInfo } from "./instagram";
+import { extractYouTube, getExtractorHeaders } from "./youtube";
 
 export const getExtractorStatus = createServerFn({ method: "GET" }).handler(async () => {
   const extractorUrl =
@@ -38,6 +38,7 @@ export const getExtractorStatus = createServerFn({ method: "GET" }).handler(asyn
   try {
     const res = await fetch(`${extractorUrl.replace(/\/$/, "")}/health`, {
       signal: AbortSignal.timeout(3000),
+      headers: getExtractorHeaders(),
     });
     return {
       connected: res.ok,
@@ -71,6 +72,23 @@ function errorInfo(url: string, code: MediaErrorCode, message?: string): MediaIn
   };
 }
 
+interface TikwmResponse {
+  code?: number;
+  data?: {
+    play?: string;
+    wmplay?: string;
+    music?: string;
+    size?: number;
+    wm_size?: number;
+    title?: string;
+    cover?: string;
+    origin_cover?: string;
+    duration?: number | string;
+    author?: { nickname?: string; unique_id?: string };
+    images?: unknown[];
+  };
+}
+
 async function extractTikTok(url: string): Promise<MediaInfo | null> {
   try {
     const res = await fetch(`https://tikwm.com/api/?url=${encodeURIComponent(url)}`, {
@@ -78,7 +96,7 @@ async function extractTikTok(url: string): Promise<MediaInfo | null> {
       signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) return null;
-    const json = (await res.json()) as any;
+    const json = (await res.json()) as TikwmResponse;
     if (json.code !== 0 || !json.data) return null;
     const d = json.data;
 
@@ -269,7 +287,9 @@ export const getMediaInfo = createServerFn({ method: "POST" })
               label: f.label,
               height:
                 f.height ??
-                (/(\d{3,4})p/.exec(f.label)?.[1] ? Number(/(\d{3,4})p/.exec(f.label)?.[1]) : undefined),
+                (/(\d{3,4})p/.exec(f.label)?.[1]
+                  ? Number(/(\d{3,4})p/.exec(f.label)?.[1])
+                  : undefined),
               hdr: /hdr/i.test(f.label) || undefined,
               codec: f.codec ?? (f.ext === "m4a" ? "aac" : f.ext),
               sizeBytes: f.sizeBytes,
@@ -284,118 +304,13 @@ export const getMediaInfo = createServerFn({ method: "POST" })
       } catch (err) {
         console.warn("YouTube extractor error:", err);
       }
-
-      try {
-        const oe = await fetch(
-          `https://www.youtube.com/oembed?url=${encodeURIComponent(data.url)}&format=json`,
-          { signal: AbortSignal.timeout(4000) },
-        );
-        if (oe.status === 404 || oe.status === 401 || oe.status === 403) {
-          return {
-            url: data.url,
-            platform: "youtube",
-            siteName: "YouTube",
-            title: "Unavailable YouTube video",
-            thumbnail: "",
-            durationSec: 0,
-            formats: [],
-            errorCode: "SITE_UNAVAILABLE",
-            errorMessage: "This YouTube video appears private, deleted, or unavailable.",
-            demo: false,
-          };
-        }
-        if (oe.ok) {
-          const j = (await oe.json()) as { title?: unknown; author_name?: unknown; thumbnail_url?: unknown };
-          return {
-            url: data.url,
-            platform: "youtube",
-            siteName: "YouTube",
-            title: typeof j?.title === "string" ? j.title : "YouTube Video",
-            author: typeof j?.author_name === "string" ? j.author_name : undefined,
-            thumbnail: typeof j?.thumbnail_url === "string" ? j.thumbnail_url : "",
-            durationSec: 0,
-            formats: [],
-            errorCode: "SITE_NEEDS_LOGIN",
-            errorMessage:
-              "YouTube asked for bot verification on the cloud server. Try again or use an external extractor.",
-            demo: false,
-          };
-        }
-      } catch {
-        // ignore oEmbed check errors
-      }
     }
 
     if (platform === "instagram") {
       try {
         const instaData = await extractInstagram(data.url);
-        if (instaData) {
-          const formats: MediaFormat[] = [];
-          if (instaData.videoVersions && instaData.videoVersions.length > 0) {
-            for (let i = 0; i < instaData.videoVersions.length; i++) {
-              const v = instaData.videoVersions[i];
-              if (!v) continue;
-              const label = v.height
-                ? `${v.height}p`
-                : i === 0
-                  ? "1080p"
-                  : `${Math.max(480, 1080 - i * 360)}p`;
-              formats.push({
-                id: `insta-${v.height || i}`,
-                kind: "video",
-                label,
-                height: v.height,
-                ext: "mp4",
-                directUrl: v.url,
-              });
-            }
-          } else if (instaData.videoUrl) {
-            formats.push({
-              id: "insta-hd",
-              kind: "video",
-              label: "1080p",
-              height: 1080,
-              ext: "mp4",
-              directUrl: instaData.videoUrl,
-            });
-          }
-
-          if (formats.length > 0 && (instaData.videoUrl || formats[0]?.directUrl)) {
-            formats.push({
-              id: "insta-audio",
-              kind: "audio",
-              label: "Original Audio",
-              codec: "aac",
-              ext: "m4a",
-              directUrl: instaData.videoUrl || formats[0]?.directUrl,
-            });
-          }
-
-          const photos: MediaPhoto[] | undefined = instaData.photos?.map((p) => ({
-            id: p.id,
-            url: p.url,
-            preview: p.preview,
-            width: p.width,
-            height: p.height,
-            ext: "jpg",
-            position: p.position,
-          }));
-
-          if (formats.length > 0 || (photos && photos.length > 0)) {
-            return {
-              url: data.url,
-              platform: "instagram",
-              siteName: "Instagram",
-              title: instaData.title,
-              author: instaData.uploader,
-              thumbnail: instaData.thumbnail,
-              durationSec: instaData.duration || 0,
-              formats,
-              photos,
-              demo: false,
-            };
-          }
-        }
+        const mapped = instaData ? instagramMediaToMediaInfo(data.url, instaData) : null;
+        if (mapped) return mapped;
       } catch (err) {
         console.warn("Instagram extractor failed:", err);
       }
@@ -450,21 +365,47 @@ export const getMediaInfo = createServerFn({ method: "POST" })
         const res = await fetch(
           `${extractorUrl.replace(/\/$/, "")}/info?url=${encodeURIComponent(data.url)}`,
           {
-            headers: { Accept: "application/json" },
+            headers: getExtractorHeaders({ Accept: "application/json" }),
             signal: AbortSignal.timeout(15_000),
           },
         );
         if (res.ok) {
-          const parsed = (await res.json()) as any;
+          const parsed = (await res.json()) as {
+            title?: string;
+            author?: string;
+            uploader?: string;
+            thumbnail?: string;
+            duration?: number;
+            formats?: Array<{
+              id?: string | number;
+              formatId?: string | number;
+              kind?: "video" | "audio";
+              label?: string;
+              resolution?: string;
+              format_note?: string;
+              vcodec?: string;
+              acodec?: string;
+              size?: number;
+              filesize?: number;
+              ext?: string;
+              directUrl?: string;
+            }>;
+          };
           const formats: MediaFormat[] = [];
           const seen = new Set<string>();
           for (const f of Array.isArray(parsed.formats) ? parsed.formats : []) {
-            const isVideo = f.vcodec && f.vcodec !== "none";
-            const isAudio = !isVideo && f.acodec && f.acodec !== "none";
+            if (f.ext === "mhtml") continue;
+            const isVideo = Boolean(f.vcodec && f.vcodec !== "none");
+            const isAudio = !isVideo && Boolean(f.acodec && f.acodec !== "none");
             if (!isVideo && !isAudio) continue;
             const id = String(f.id ?? f.formatId ?? formats.length);
+            const resMatch = /(\d+)x(\d+)/.exec(String(f.resolution || ""));
+            const height = resMatch?.[2] ? Number(resMatch[2]) : undefined;
             const label = String(
-              f.label ?? (f.resolution || f.format_note || (isAudio ? "Audio" : "Video")),
+              f.label ??
+                (height
+                  ? `${height}p`
+                  : f.resolution || f.format_note || (isAudio ? "Audio" : "Video")),
             );
             if (seen.has(`${isAudio ? "a" : "v"}-${label}`)) continue;
             seen.add(`${isAudio ? "a" : "v"}-${label}`);
@@ -472,12 +413,17 @@ export const getMediaInfo = createServerFn({ method: "POST" })
               id,
               kind: f.kind ?? (isAudio ? "audio" : "video"),
               label,
+              height,
               sizeBytes: f.size ?? f.filesize,
               sizeExact: Boolean(f.size ?? f.filesize),
               ext: f.ext || (isAudio ? "mp3" : "mp4"),
               directUrl: f.directUrl,
             });
           }
+          formats.sort((a, b) => {
+            if (a.kind !== b.kind) return a.kind === "video" ? -1 : 1;
+            return (b.height ?? 0) - (a.height ?? 0);
+          });
           if (formats.length > 0) {
             return {
               url: data.url,
@@ -499,81 +445,111 @@ export const getMediaInfo = createServerFn({ method: "POST" })
 
     // 5. Try local yt-dlp if available (Node runtime)
     try {
-      const ytdlModule = (await import("yt-dlp-exec").catch(() => null)) as any;
+      const ytdlModule = (await import("yt-dlp-exec").catch(() => null)) as
+        | {
+            default?: (url: string, flags: Record<string, unknown>) => Promise<unknown>;
+          }
+        | ((url: string, flags: Record<string, unknown>) => Promise<unknown>)
+        | null;
       if (ytdlModule) {
-        const ytdl =
-          typeof ytdlModule === "function" ? ytdlModule : ytdlModule.default || ytdlModule;
-        const raw = (await ytdl(data.url, {
-          dumpSingleJson: true,
-          noWarnings: true,
-          preferFreeFormats: true,
-        })) as any;
+        const ytdl = typeof ytdlModule === "function" ? ytdlModule : ytdlModule.default;
+        if (typeof ytdl === "function") {
+          const raw = (await ytdl(data.url, {
+            dumpSingleJson: true,
+            noWarnings: true,
+            preferFreeFormats: true,
+          })) as {
+            title?: string;
+            uploader?: string;
+            channel?: string;
+            creator?: string;
+            uploader_id?: string;
+            thumbnail?: string;
+            thumbnails?: Array<{ url?: string }>;
+            duration?: number;
+            formats?: Array<{
+              format_id?: string | number;
+              vcodec?: string;
+              acodec?: string;
+              height?: number;
+              resolution?: string;
+              format_note?: string;
+              dynamic_range?: string;
+              filesize?: number;
+              filesize_approx?: number;
+              ext?: string;
+              url?: string;
+              abr?: number;
+              language?: string;
+            }>;
+          };
 
-        if (raw && raw.title) {
-          const title: string = raw.title;
-          const author: string | undefined =
-            raw.uploader || raw.channel || raw.creator || raw.uploader_id;
-          const thumbnail: string =
-            raw.thumbnail || (Array.isArray(raw.thumbnails) && raw.thumbnails[0]?.url) || "";
-          const durationSec: number = Math.round(Number(raw.duration) || 0);
+          if (raw && raw.title) {
+            const title: string = raw.title;
+            const author: string | undefined =
+              raw.uploader || raw.channel || raw.creator || raw.uploader_id;
+            const thumbnail: string =
+              raw.thumbnail || (Array.isArray(raw.thumbnails) && raw.thumbnails[0]?.url) || "";
+            const durationSec: number = Math.round(Number(raw.duration) || 0);
 
-          const formats: MediaFormat[] = [];
-          const seenLabels = new Set<string>();
-          const rawFormats: any[] = Array.isArray(raw.formats) ? raw.formats : [];
+            const formats: MediaFormat[] = [];
+            const seenLabels = new Set<string>();
+            const rawFormats = Array.isArray(raw.formats) ? raw.formats : [];
 
-          for (const f of rawFormats.filter((f) => f.vcodec && f.vcodec !== "none")) {
-            const height =
-              f.height || (f.resolution ? parseInt(f.resolution.split("x")[1] || "0", 10) : 0);
-            const label = height ? `${height}p` : f.format_note || "Video";
-            if (seenLabels.has(label)) continue;
-            seenLabels.add(label);
-            formats.push({
-              id: String(f.format_id),
-              kind: "video",
-              label,
-              height: height || undefined,
-              hdr: Boolean(f.dynamic_range && f.dynamic_range !== "SDR"),
-              sizeBytes: f.filesize || f.filesize_approx,
-              sizeExact: Boolean(f.filesize),
-              ext: f.ext || "mp4",
-              directUrl: typeof f.url === "string" ? f.url : undefined,
-            });
-            if (formats.length >= 8) break;
-          }
+            for (const f of rawFormats.filter((f) => f.vcodec && f.vcodec !== "none")) {
+              const height =
+                f.height || (f.resolution ? parseInt(f.resolution.split("x")[1] || "0", 10) : 0);
+              const label = height ? `${height}p` : f.format_note || "Video";
+              if (seenLabels.has(label)) continue;
+              seenLabels.add(label);
+              formats.push({
+                id: String(f.format_id),
+                kind: "video",
+                label,
+                height: height || undefined,
+                hdr: Boolean(f.dynamic_range && f.dynamic_range !== "SDR"),
+                sizeBytes: f.filesize || f.filesize_approx,
+                sizeExact: Boolean(f.filesize),
+                ext: f.ext || "mp4",
+                directUrl: typeof f.url === "string" ? f.url : undefined,
+              });
+              if (formats.length >= 8) break;
+            }
 
-          for (const f of rawFormats.filter(
-            (f) => f.vcodec === "none" && f.acodec && f.acodec !== "none",
-          )) {
-            const abr = f.abr ? `${Math.round(f.abr)} kbps` : "Audio";
-            if (seenLabels.has(`a-${abr}`)) continue;
-            seenLabels.add(`a-${abr}`);
-            formats.push({
-              id: String(f.format_id),
-              kind: "audio",
-              label: abr,
-              kbps: f.abr ? Math.round(f.abr) : undefined,
-              codec: f.acodec,
-              language: f.language ?? null,
-              sizeBytes: f.filesize || f.filesize_approx,
-              sizeExact: Boolean(f.filesize),
-              ext: f.ext || "m4a",
-              directUrl: typeof f.url === "string" ? f.url : undefined,
-            });
-            if (formats.filter((x) => x.kind === "audio").length >= 4) break;
-          }
+            for (const f of rawFormats.filter(
+              (f) => f.vcodec === "none" && f.acodec && f.acodec !== "none",
+            )) {
+              const abr = f.abr ? `${Math.round(f.abr)} kbps` : "Audio";
+              if (seenLabels.has(`a-${abr}`)) continue;
+              seenLabels.add(`a-${abr}`);
+              formats.push({
+                id: String(f.format_id),
+                kind: "audio",
+                label: abr,
+                kbps: f.abr ? Math.round(f.abr) : undefined,
+                codec: f.acodec,
+                language: f.language ?? null,
+                sizeBytes: f.filesize || f.filesize_approx,
+                sizeExact: Boolean(f.filesize),
+                ext: f.ext || "m4a",
+                directUrl: typeof f.url === "string" ? f.url : undefined,
+              });
+              if (formats.filter((x) => x.kind === "audio").length >= 4) break;
+            }
 
-          if (formats.length > 0) {
-            return {
-              url: data.url,
-              platform,
-              siteName: PLATFORM_LABEL[platform],
-              title,
-              author,
-              thumbnail,
-              durationSec,
-              formats,
-              demo: false,
-            };
+            if (formats.length > 0) {
+              return {
+                url: data.url,
+                platform,
+                siteName: PLATFORM_LABEL[platform],
+                title,
+                author,
+                thumbnail,
+                durationSec,
+                formats,
+                demo: false,
+              };
+            }
           }
         }
       }
@@ -581,13 +557,60 @@ export const getMediaInfo = createServerFn({ method: "POST" })
       // Local yt-dlp not available
     }
 
-    // 6. Try generic direct file probe if URL wasn't already probed
+    // 6. Check YouTube oEmbed status for clearer error reporting when all extractors failed
+    if (platform === "youtube") {
+      try {
+        const oe = await fetch(
+          `https://www.youtube.com/oembed?url=${encodeURIComponent(data.url)}&format=json`,
+          { signal: AbortSignal.timeout(4000) },
+        );
+        if (oe.status === 404 || oe.status === 401 || oe.status === 403) {
+          return {
+            url: data.url,
+            platform: "youtube",
+            siteName: "YouTube",
+            title: "Unavailable YouTube video",
+            thumbnail: "",
+            durationSec: 0,
+            formats: [],
+            errorCode: "SITE_UNAVAILABLE",
+            errorMessage: "This YouTube video appears private, deleted, or unavailable.",
+            demo: false,
+          };
+        }
+        if (oe.ok) {
+          const j = (await oe.json()) as {
+            title?: unknown;
+            author_name?: unknown;
+            thumbnail_url?: unknown;
+          };
+          return {
+            url: data.url,
+            platform: "youtube",
+            siteName: "YouTube",
+            title: typeof j?.title === "string" ? j.title : "YouTube Video",
+            author: typeof j?.author_name === "string" ? j.author_name : undefined,
+            thumbnail: typeof j?.thumbnail_url === "string" ? j.thumbnail_url : "",
+            durationSec: 0,
+            formats: [],
+            errorCode: "SITE_NEEDS_LOGIN",
+            errorMessage:
+              "YouTube asked for bot verification on the cloud server. Try again or use an external extractor.",
+            demo: false,
+          };
+        }
+      } catch {
+        // ignore oEmbed check errors
+      }
+    }
+
+    // 7. Try generic direct file probe if URL wasn't already probed
     if (platform === "unknown") {
       const direct = await probeDirectFile(data.url);
       if (direct) return direct;
     }
 
-    // 7. Honest Maglev error instead of silent fake media
+    // 8. Honest Maglev error instead of silent fake media
     return errorInfo(
       data.url,
       platform === "unknown" ? "SITE_NOT_SUPPORTED" : "SITE_FAILED",

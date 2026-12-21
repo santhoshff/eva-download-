@@ -54,8 +54,8 @@ function tidyTitle(raw: string): string {
 const SXXEYY =
   /(?:^|[^a-z0-9])s(\d{1,2})[ ._-]?e(\d{1,3})(?:(?:[ ._-]?e\d{1,3})|(?:-\d{1,3}))*(?![a-z0-9])/i;
 const NXNN = /(?:^|[^a-z0-9])(\d{1,2})x(\d{2,3})(?![a-z0-9])/i;
-const YEAR = /(?:^|[\s.(\[_-])((?:19|20)\d{2})(?=$|[\s.)\]_-])/g;
-const ANIME = /^(.*?)[\s._]+-[\s._]+(\d{1,4})(?:v\d)?(?=$|[\s._\[(])/;
+const YEAR = /(?:^|[\s.([_-])((?:19|20)\d{2})(?=$|[\s.)\]_-])/g;
+const ANIME = /^(.*?)[\s._]+-[\s._]+(\d{1,4})(?:v\d)?(?=$|[\s._[(])/;
 
 export function parseName(fileName: string): ParsedName {
   const name = stripName(fileName);
@@ -89,7 +89,7 @@ export function parseName(fileName: string): ParsedName {
     if (m.index >= tagAt && yearAt >= 0) break;
     const y = Number(m[1]);
     if (y > latest) continue;
-    if (noGroup.slice(0, m.index).replace(/[\s.()\[\]_-]/g, "") === "") continue;
+    if (noGroup.slice(0, m.index).replace(/[\s.()[\]_-]/g, "") === "") continue;
     if (m.index >= tagAt) continue;
     yearAt = m.index;
     year = y;

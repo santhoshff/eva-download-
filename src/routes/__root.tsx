@@ -6,6 +6,7 @@ import {
   useRouter,
   HeadContent,
   Scripts,
+  type ErrorComponentProps,
 } from "@tanstack/react-router";
 import { useEffect, type ReactNode } from "react";
 import { applyThemeToDocument, readPrefs, subscribePrefs } from "@/lib/library";
@@ -33,9 +34,12 @@ function NotFoundComponent() {
   );
 }
 
-function ErrorComponent({ error, reset }: { error: Error; reset: () => void }) {
+function ErrorComponent({ error, reset }: ErrorComponentProps) {
   console.error("Root ErrorComponent caught:", error);
   const router = useRouter();
+  const err = error instanceof Error ? error : null;
+  const errName = err?.name || "Error";
+  const errMessage = err?.message || String(error ?? "Unknown error");
 
   return (
     <div className="flex min-h-screen items-center justify-center bg-background px-4">
@@ -46,14 +50,14 @@ function ErrorComponent({ error, reset }: { error: Error; reset: () => void }) {
         <p className="mt-2 text-sm text-muted-foreground">
           Something went wrong on our end. You can try refreshing or head back home.
         </p>
-        {error && (
+        {Boolean(error) && (
           <div className="mt-4 rounded-lg border border-destructive/20 bg-destructive/10 p-3 text-left">
             <p className="font-mono text-xs font-semibold text-destructive">
-              {error.name || "Error"}: {error.message || String(error)}
+              {errName}: {errMessage}
             </p>
-            {error.stack && (
+            {err?.stack && (
               <pre className="mt-2 max-h-48 overflow-auto font-mono text-[11px] text-destructive/80 whitespace-pre-wrap">
-                {error.stack}
+                {err.stack}
               </pre>
             )}
           </div>

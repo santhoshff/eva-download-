@@ -8,7 +8,12 @@ import type { SubtitleCandidate, SubtitleQuery } from "./types.ts";
 
 // ---------------------------------------------------------------- words and titles
 
-const NON_ASCII = /[^\x00-\x7f]/;
+function hasNonAscii(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) > 0x7f) return true;
+  }
+  return false;
+}
 
 /**
  * `s` with accents dropped (normalised to `form`, combining marks removed). Plain ASCII comes back as is without calling
@@ -16,7 +21,7 @@ const NON_ASCII = /[^\x00-\x7f]/;
  * adds up to seconds when a source lists thousands of titles.
  */
 export function foldAccents(s: string, form: "NFD" | "NFKD" = "NFKD"): string {
-  if (!NON_ASCII.test(s)) return s;
+  if (!hasNonAscii(s)) return s;
   return s.normalize(form).replace(/[\u0300-\u036f]/g, "");
 }
 
@@ -295,10 +300,10 @@ export function joinBase(base: string, path: string): string {
 }
 
 /** A JSON array body as a list of loose objects; anything else (a page, an object) is an empty list. */
-export function parseJsonList(body: string): any[] {
+export function parseJsonList(body: string): Record<string, unknown>[] {
   try {
-    const v = JSON.parse(body);
-    return Array.isArray(v) ? v : [];
+    const v: unknown = JSON.parse(body);
+    return Array.isArray(v) ? (v as Record<string, unknown>[]) : [];
   } catch {
     if (/^\s*<(!doctype|html)/i.test(body))
       throw new ProviderError("blocked", "Blocked by a bot check");

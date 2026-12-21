@@ -89,7 +89,7 @@ export function SubtitlePanel({ defaultTitle }: Props) {
           hearingImpaired: item.hearingImpaired,
         },
       });
-      saveTextFile(prepared.text, prepared.suggestedName);
+      await saveTextFile(prepared.text, prepared.suggestedName);
       setSavedSub(prepared.suggestedName);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Couldn't download subtitle.");

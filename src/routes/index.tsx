@@ -145,7 +145,9 @@ function Home() {
         setBubbleOn(isFloatingBubbleActive());
         if (canDrawOverlays()) {
           setBubbleHint((prev) =>
-            prev?.includes("Display over other apps") ? "Overlay allowed — tap Enable to float the round icon." : prev,
+            prev?.includes("Display over other apps")
+              ? "Overlay allowed — tap Enable to float the round icon."
+              : prev,
           );
         }
       }

@@ -133,7 +133,9 @@ export function subscribeLibrary(cb: () => void) {
       try {
         window.removeEventListener(EVENT, cb);
         window.removeEventListener("storage", cb);
-      } catch {}
+      } catch {
+        // ignore listener cleanup errors
+      }
     };
   } catch {
     return () => {};
