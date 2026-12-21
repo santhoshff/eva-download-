@@ -309,17 +309,49 @@ export function DownloadSheet({ url, onClose }: Props) {
     chosenPhotos: MediaPhoto[],
     controller: AbortController,
   ) => {
+    const useNative = hasNativeDirectDownloader();
     let lastFile = safeFileName(media.title, chosenPhotos[0]?.ext || "jpg");
     let totalBytes = 0;
     for (let i = 0; i < chosenPhotos.length; i++) {
       const photo = chosenPhotos[i];
       if (!photo) continue;
+      const suffix = chosenPhotos.length > 1 ? `-${i + 1}` : "";
+      const ext = photo.ext || "jpg";
+      lastFile = safeFileName(`${media.title}${suffix}`, ext);
+      const note = `Photo ${i + 1} of ${chosenPhotos.length}`;
       setStage({
         kind: "downloading",
         pct: Math.round((i / chosenPhotos.length) * 100),
         received: totalBytes,
-        note: `Photo ${i + 1} of ${chosenPhotos.length}`,
+        note,
       });
+
+      if (useNative && photo.url.startsWith("http")) {
+        try {
+          const mime = ext === "png" ? "image/png" : ext === "webp" ? "image/webp" : "image/jpeg";
+          const res = await downloadUrlNatively(
+            photo.url,
+            media.url,
+            lastFile,
+            mime,
+            (received) => {
+              setStage({
+                kind: "downloading",
+                pct: Math.round(((i + 0.5) / chosenPhotos.length) * 100),
+                received: totalBytes + received,
+                note,
+              });
+            },
+            controller.signal,
+          );
+          lastFile = res.fileName;
+          totalBytes += res.sizeBytes;
+          continue;
+        } catch (nativeErr) {
+          if ((nativeErr as Error).name === "AbortError") throw nativeErr;
+        }
+      }
+
       const res = await fetch(
         `/api/download?url=${encodeURIComponent(media.url)}&format=photo&directUrl=${encodeURIComponent(photo.url)}`,
         { signal: controller.signal },
@@ -327,8 +359,6 @@ export function DownloadSheet({ url, onClose }: Props) {
       if (!res.ok) throw new Error(`Photo ${i + 1} failed (${res.status})`);
       const blob = await res.blob();
       totalBytes += blob.size;
-      const suffix = chosenPhotos.length > 1 ? `-${i + 1}` : "";
-      lastFile = safeFileName(`${media.title}${suffix}`, photo.ext || "jpg");
       await saveBlob(blob, lastFile);
     }
     return { fileName: lastFile, totalBytes };

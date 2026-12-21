@@ -22,6 +22,11 @@ export const VIDEO_HOST_RULES: readonly VideoHostRule[] = [
     name: "Instagram",
     path: "^/(?:[^/]+/)?(?:reels?|p|tv|share)/(?:(?:reel|p|tv)/)?[\\w-]+",
   },
+  {
+    host: "instagr.am",
+    name: "Instagram",
+    path: "^/(?:reels?|p|tv|share)/(?:(?:reel|p|tv)/)?[\\w-]+",
+  },
   { host: "reddit.com", name: "Reddit", path: "^/r/[^/]+/comments/\\w+" },
   { host: "vimeo.com", name: "Vimeo", path: "^/(?:[^/]+/)*\\d{5,}" },
   { host: "tiktok.com", name: "TikTok", path: "^/@[^/]+/video/\\d+" },

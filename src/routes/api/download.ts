@@ -307,12 +307,13 @@ export const Route = createFileRoute("/api/download")({
         }
 
         // 4. Instagram stream fallback
-        if (url.includes("instagram.com")) {
+        if (url.includes("instagram.com") || url.includes("instagr.am")) {
           try {
             const igData = await extractInstagram(url);
-            const igVideoUrl = igData?.videoVersions?.[0]?.url || igData?.videoUrl;
-            if (igVideoUrl) {
-              const igRes = await fetch(igVideoUrl, {
+            const igMediaUrl =
+              igData?.videoVersions?.[0]?.url || igData?.videoUrl || igData?.photos?.[0]?.url;
+            if (igMediaUrl) {
+              const igRes = await fetch(igMediaUrl, {
                 headers: {
                   "User-Agent": DEFAULT_UA,
                   Accept: "*/*",
@@ -326,9 +327,17 @@ export const Route = createFileRoute("/api/download")({
                 const cl = igRes.headers.get("content-length");
                 if (ct) headers.set("content-type", ct);
                 if (cl) headers.set("content-length", cl);
+                const ext =
+                  ct?.includes("image/jpeg") || ct?.includes("image/jpg")
+                    ? "jpg"
+                    : ct?.includes("image/png")
+                      ? "png"
+                      : isAudio
+                        ? "m4a"
+                        : "mp4";
                 headers.set(
                   "content-disposition",
-                  `attachment; filename="${igData.id || "reel"}.${isAudio ? "m4a" : "mp4"}"`,
+                  `attachment; filename="${igData.id || "reel"}.${ext}"`,
                 );
                 headers.set("cache-control", "no-store");
                 return new Response(igRes.body, { status: 200, headers });
