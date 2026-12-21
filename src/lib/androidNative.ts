@@ -469,32 +469,32 @@ export async function extractYouTubeOnDevice(url: string): Promise<MediaInfo | n
     }
   };
 
-  const [androidJson, vrJson] = await Promise.all([callAndroidPlayer(), callVrPlayer()]);
+  const [iosJson, androidJson, vrJson] = await Promise.all([
+    callIosPlayer(),
+    callAndroidPlayer(),
+    callVrPlayer(),
+  ]);
 
+  const iosOk = hasDirectStreamUrls(iosJson) ? iosJson : null;
   const vrOk = hasDirectStreamUrls(vrJson) ? vrJson : null;
   const androidOk = hasDirectStreamUrls(androidJson) ? androidJson : null;
-  const vrAdaptiveOk =
-    Boolean(vrOk) &&
-    Array.isArray(vrOk?.streamingData?.adaptiveFormats) &&
-    vrOk.streamingData.adaptiveFormats.some((f) => typeof f?.url === "string");
+  const hasAdaptiveFromPrimary =
+    Boolean(iosOk?.streamingData?.adaptiveFormats?.some((f) => typeof f?.url === "string")) ||
+    Boolean(vrOk?.streamingData?.adaptiveFormats?.some((f) => typeof f?.url === "string"));
 
-  // Query VISIONOS if ANDROID_VR did not return adaptive HD streams
-  const visionJson = vrAdaptiveOk ? null : await callVisionOsPlayer();
+  // Query VISIONOS only if IOS and ANDROID_VR did not return adaptive HD streams
+  const visionJson = hasAdaptiveFromPrimary ? null : await callVisionOsPlayer();
   const visionOk = hasDirectStreamUrls(visionJson) ? visionJson : null;
 
-  // Last-resort IOS 20.10.4 if ANDROID_VR, VISIONOS, and ANDROID all returned zero playable stream URLs
-  const iosJson = vrOk || visionOk || androidOk ? null : await callIosPlayer();
-  const iosOk = hasDirectStreamUrls(iosJson) ? iosJson : null;
-
-  const active = vrOk || visionOk || androidOk || iosOk;
+  const active = iosOk || androidOk || vrOk || visionOk;
   if (!active) return null;
 
   const details =
     active.videoDetails ||
+    iosJson?.videoDetails ||
     androidJson?.videoDetails ||
     vrJson?.videoDetails ||
     visionJson?.videoDetails ||
-    iosJson?.videoDetails ||
     {};
   const title =
     typeof details.title === "string" && details.title.trim() ? details.title : "YouTube Video";
@@ -508,25 +508,28 @@ export async function extractYouTubeOnDevice(url: string): Promise<MediaInfo | n
     (typeof thumbs[thumbs.length - 1]?.url === "string" ? thumbs[thumbs.length - 1]?.url : "") ||
     `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
 
+  // Only include ANDROID_VR progressive itag 18 when IOS/ANDROID produced no streams (VR itag 18 can 403 past 2-6 MB)
   const progList: RawYouTubeFormat[] = [
-    ...(Array.isArray(androidOk?.streamingData?.formats) ? androidOk.streamingData.formats : []),
-    ...(Array.isArray(vrOk?.streamingData?.formats) ? vrOk.streamingData.formats : []),
-    ...(Array.isArray(visionOk?.streamingData?.formats) ? visionOk.streamingData.formats : []),
     ...(Array.isArray(iosOk?.streamingData?.formats) ? iosOk.streamingData.formats : []),
+    ...(Array.isArray(androidOk?.streamingData?.formats) ? androidOk.streamingData.formats : []),
+    ...(Array.isArray(visionOk?.streamingData?.formats) ? visionOk.streamingData.formats : []),
+    ...(!iosOk && !androidOk && Array.isArray(vrOk?.streamingData?.formats)
+      ? vrOk.streamingData.formats
+      : []),
   ];
 
   const allAdaptive: RawYouTubeFormat[] = [
-    ...(Array.isArray(vrOk?.streamingData?.adaptiveFormats)
-      ? vrOk.streamingData.adaptiveFormats
-      : []),
-    ...(Array.isArray(visionOk?.streamingData?.adaptiveFormats)
-      ? visionOk.streamingData.adaptiveFormats
+    ...(Array.isArray(iosOk?.streamingData?.adaptiveFormats)
+      ? iosOk.streamingData.adaptiveFormats
       : []),
     ...(Array.isArray(androidOk?.streamingData?.adaptiveFormats)
       ? androidOk.streamingData.adaptiveFormats
       : []),
-    ...(Array.isArray(iosOk?.streamingData?.adaptiveFormats)
-      ? iosOk.streamingData.adaptiveFormats
+    ...(Array.isArray(visionOk?.streamingData?.adaptiveFormats)
+      ? visionOk.streamingData.adaptiveFormats
+      : []),
+    ...(Array.isArray(vrOk?.streamingData?.adaptiveFormats)
+      ? vrOk.streamingData.adaptiveFormats
       : []),
   ];
 

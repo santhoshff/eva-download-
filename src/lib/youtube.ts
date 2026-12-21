@@ -791,9 +791,33 @@ async function extractViaDirectInnertube(videoId: string): Promise<YouTubeMedia 
     }
   };
 
-  // Query ANDROID (21.03.36) and ANDROID_VR (1.65.10) in parallel — neither requires a PoToken for full GETs.
-  // Deliberately exclude IOS (20.10.4) without a PoToken because its adaptive URLs 403 mid-download.
-  const [androidJson, vrJson] = await Promise.all([
+  // Query IOS (20.10.4), ANDROID (21.03.36), and ANDROID_VR (1.65.10) in parallel.
+  // IOS 20.10.4 with visitorData avoids ANDROID_VR's 2-6 MB HTTP 403 cutoff on multi-chunk downloads.
+  const [iosJson, androidJson, vrJson] = await Promise.all([
+    fetchPlayer(
+      {
+        videoId,
+        racyCheckOk: true,
+        contentCheckOk: true,
+        context: {
+          client: {
+            hl: "en",
+            gl: "US",
+            ...(visitorData ? { visitorData } : {}),
+            clientName: "IOS",
+            clientVersion: "20.10.4",
+            deviceMake: "Apple",
+            deviceModel: "iPhone16,2",
+            osName: "iPhone",
+            osVersion: "18.3.2",
+          },
+          user: { enableSafetyMode: false, lockedSafetyMode: false },
+        },
+      },
+      IOS_YT_UA,
+      "5",
+      "20.10.4",
+    ),
     fetchPlayer(
       {
         videoId,
@@ -854,15 +878,15 @@ async function extractViaDirectInnertube(videoId: string): Promise<YouTubeMedia 
     ),
   ]);
 
+  const iosOk = hasDirectStreamUrls(iosJson) ? iosJson : null;
   const androidOk = hasDirectStreamUrls(androidJson) ? androidJson : null;
   const vrOk = hasDirectStreamUrls(vrJson) ? vrJson : null;
-  const vrHasAdaptive =
-    vrOk &&
-    Array.isArray(vrOk?.streamingData?.adaptiveFormats) &&
-    vrOk.streamingData.adaptiveFormats.some((f) => typeof f?.url === "string");
+  const hasAdaptiveFromPrimary =
+    Boolean(iosOk?.streamingData?.adaptiveFormats?.some((f) => typeof f?.url === "string")) ||
+    Boolean(vrOk?.streamingData?.adaptiveFormats?.some((f) => typeof f?.url === "string"));
 
-  // Try VISIONOS 0.1 only when ANDROID_VR returned no adaptive video/audio URLs
-  const visionJson = vrHasAdaptive
+  // Try VISIONOS 0.1 only when IOS and ANDROID_VR returned no adaptive video/audio URLs
+  const visionJson = hasAdaptiveFromPrimary
     ? null
     : await fetchPlayer(
         {
@@ -889,11 +913,12 @@ async function extractViaDirectInnertube(videoId: string): Promise<YouTubeMedia 
       );
   const visionOk = hasDirectStreamUrls(visionJson) ? visionJson : null;
 
-  const active = vrOk || visionOk || androidOk;
+  const active = iosOk || androidOk || vrOk || visionOk;
   if (!active) return null;
 
   const details =
     active.videoDetails ||
+    iosJson?.videoDetails ||
     androidJson?.videoDetails ||
     vrJson?.videoDetails ||
     visionJson?.videoDetails ||
@@ -911,20 +936,26 @@ async function extractViaDirectInnertube(videoId: string): Promise<YouTubeMedia 
     `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
 
   const progList: RawYouTubeFormat[] = [
+    ...(Array.isArray(iosOk?.streamingData?.formats) ? iosOk.streamingData.formats : []),
     ...(Array.isArray(androidOk?.streamingData?.formats) ? androidOk.streamingData.formats : []),
-    ...(Array.isArray(vrOk?.streamingData?.formats) ? vrOk.streamingData.formats : []),
     ...(Array.isArray(visionOk?.streamingData?.formats) ? visionOk.streamingData.formats : []),
+    ...(!iosOk && !androidOk && Array.isArray(vrOk?.streamingData?.formats)
+      ? vrOk.streamingData.formats
+      : []),
   ];
 
   const allAdaptive: RawYouTubeFormat[] = [
-    ...(Array.isArray(vrOk?.streamingData?.adaptiveFormats)
-      ? vrOk.streamingData.adaptiveFormats
+    ...(Array.isArray(iosOk?.streamingData?.adaptiveFormats)
+      ? iosOk.streamingData.adaptiveFormats
+      : []),
+    ...(Array.isArray(androidOk?.streamingData?.adaptiveFormats)
+      ? androidOk.streamingData.adaptiveFormats
       : []),
     ...(Array.isArray(visionOk?.streamingData?.adaptiveFormats)
       ? visionOk.streamingData.adaptiveFormats
       : []),
-    ...(Array.isArray(androidOk?.streamingData?.adaptiveFormats)
-      ? androidOk.streamingData.adaptiveFormats
+    ...(Array.isArray(vrOk?.streamingData?.adaptiveFormats)
+      ? vrOk.streamingData.adaptiveFormats
       : []),
   ];
 
@@ -1032,7 +1063,7 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
     console.warn("[YouTube Extraction] Direct Innertube warning:", err);
   }
 
-  // 3. Innertube.js Multi-Client Extraction (Live ANDROID_VR + Android + TV_EMBEDDED, plus iOS when PoToken is configured)
+  // 3. Innertube.js Multi-Client Extraction (Live IOS + MWEB + ANDROID_VR + Android + TV_EMBEDDED)
   try {
     const pot = await resolvePoToken().catch(() => null);
     const hasPoToken = Boolean(pot?.poToken);
@@ -1044,7 +1075,9 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
       hasPoToken ? getIOSInnertube().catch(() => null) : Promise.resolve(null),
     ]);
 
-    const [vrInfo, androidInfo, tvInfo, iosInfo] = await Promise.all([
+    const [iosLiveInfo, mwebInfo, vrInfo, androidInfo, tvInfo, iosInfo] = await Promise.all([
+      liveYt ? liveYt.getBasicInfo(videoId, { client: "IOS" }).catch(() => null) : null,
+      liveYt ? liveYt.getBasicInfo(videoId, { client: "MWEB" }).catch(() => null) : null,
       liveYt ? liveYt.getBasicInfo(videoId, { client: "ANDROID_VR" }).catch(() => null) : null,
       androidYt ? androidYt.getBasicInfo(videoId).catch(() => null) : null,
       tvYt ? tvYt.getBasicInfo(videoId).catch(() => null) : null,
@@ -1069,6 +1102,12 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
         info?.streaming_data?.formats?.length || info?.streaming_data?.adaptive_formats?.length,
       );
 
+    const iosLiveUsable = hasUsableStreams(iosLiveInfo as InnertubeBasicInfoLike | null)
+      ? (iosLiveInfo as InnertubeBasicInfoLike)
+      : null;
+    const mwebUsable = hasUsableStreams(mwebInfo as InnertubeBasicInfoLike | null)
+      ? (mwebInfo as InnertubeBasicInfoLike)
+      : null;
     const vrUsable = hasUsableStreams(vrInfo as InnertubeBasicInfoLike | null)
       ? (vrInfo as InnertubeBasicInfoLike)
       : null;
@@ -1082,8 +1121,19 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
       ? (iosInfo as InnertubeBasicInfoLike)
       : null;
 
-    const activeInfo = vrUsable || androidUsable || tvUsable || iosUsable;
-    const activeYt = vrUsable ? liveYt : androidUsable ? androidYt : tvUsable ? tvYt : iosYt;
+    const activeInfo =
+      iosLiveUsable || mwebUsable || androidUsable || tvUsable || iosUsable || vrUsable;
+    const activeYt = iosLiveUsable
+      ? liveYt
+      : mwebUsable
+        ? liveYt
+        : androidUsable
+          ? androidYt
+          : tvUsable
+            ? tvYt
+            : iosUsable
+              ? iosYt
+              : liveYt;
 
     if (activeInfo && activeYt) {
       const basic = activeInfo.basic_info;
@@ -1119,7 +1169,7 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
       };
 
       const progPairs: Array<{ f: InnertubeFormatLike; player: unknown }> = [
-        ...(vrUsable?.streaming_data?.formats || []).map((f) => ({
+        ...(mwebUsable?.streaming_data?.formats || []).map((f) => ({
           f,
           player: liveYt?.session?.player,
         })),
@@ -1131,12 +1181,22 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
           f,
           player: tvYt?.session?.player,
         })),
+        ...(!mwebUsable && !androidUsable && !iosLiveUsable
+          ? (vrUsable?.streaming_data?.formats || []).map((f) => ({
+              f,
+              player: liveYt?.session?.player,
+            }))
+          : []),
       ];
 
       const adapPairs: Array<{ f: InnertubeFormatLike; player: unknown }> = [
-        ...(vrUsable?.streaming_data?.adaptive_formats || []).map((f) => ({
+        ...(iosLiveUsable?.streaming_data?.adaptive_formats || []).map((f) => ({
           f,
           player: liveYt?.session?.player,
+        })),
+        ...(iosUsable?.streaming_data?.adaptive_formats || []).map((f) => ({
+          f,
+          player: iosYt?.session?.player,
         })),
         ...(androidUsable?.streaming_data?.adaptive_formats || []).map((f) => ({
           f,
@@ -1146,9 +1206,9 @@ export async function extractYouTube(url: string): Promise<YouTubeMedia | null> 
           f,
           player: tvYt?.session?.player,
         })),
-        ...(iosUsable?.streaming_data?.adaptive_formats || []).map((f) => ({
+        ...(vrUsable?.streaming_data?.adaptive_formats || []).map((f) => ({
           f,
-          player: iosYt?.session?.player,
+          player: liveYt?.session?.player,
         })),
       ];
 

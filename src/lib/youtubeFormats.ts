@@ -11,6 +11,15 @@ export interface RawYouTubeFormat {
   contentLength?: string | number | undefined;
 }
 
+function effectiveResolution(rawHeight: unknown, rawLabel?: unknown): number {
+  const m = /^(\d{3,4})p/i.exec(String(rawLabel || "").trim());
+  if (m?.[1]) {
+    const parsed = Number(m[1]);
+    if (parsed >= 144) return parsed;
+  }
+  return Number(rawHeight || 0);
+}
+
 function qualityTagForHeight(height: number, rawLabel?: unknown): string {
   const base =
     typeof rawLabel === "string" && /^\d{3,4}p/i.test(rawLabel)
@@ -89,11 +98,11 @@ export function buildYouTubeFormatList(params: {
     if (audioFormats.length >= 3) break;
   }
 
-  // 2. Collect progressive (single-file Video + Audio) MP4 streams by height
+  // 2. Collect progressive (single-file Video + Audio) MP4 streams by resolution
   const progByHeight = new Map<number, MediaFormat>();
   for (const f of progList) {
     if (typeof f?.url !== "string" || !f.url.startsWith("http")) continue;
-    const h = Number(f.height || 360);
+    const h = effectiveResolution(f.height || 360, f.qualityLabel);
     if (h < 144 || progByHeight.has(h)) continue;
     const tag = qualityTagForHeight(h, f.qualityLabel);
     const sizeNum = Number(f.contentLength) || 0;
@@ -117,7 +126,7 @@ export function buildYouTubeFormatList(params: {
     if (typeof vf?.url !== "string" || !vf.url.startsWith("http")) continue;
     const mime = String(vf.mimeType || "").toLowerCase();
     if (!mime.startsWith("video/mp4")) continue;
-    const h = Number(vf.height || 0);
+    const h = effectiveResolution(vf.height, vf.qualityLabel);
     if (h < 144) continue;
     const current = bestAdaptiveByHeight.get(h);
     if (!current || scoreAdaptiveVideoCandidate(vf) > scoreAdaptiveVideoCandidate(current)) {

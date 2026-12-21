@@ -474,6 +474,11 @@ public class MainActivity extends BridgeActivity {
             conn = openWithRedirects(urlStr, "GET", firstHeaders, null, 15_000, 30_000);
 
             int status = conn.getResponseCode();
+            if (isGoogleVideo && status == 403) {
+                conn.disconnect();
+                conn = openWithRedirects(urlStr, "GET", headersJson, null, 15_000, 30_000);
+                status = conn.getResponseCode();
+            }
             if (status < 200 || status >= 300) {
                 throw new Exception("CDN returned HTTP " + status);
             }
